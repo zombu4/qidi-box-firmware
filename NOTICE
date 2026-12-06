@@ -1,0 +1,65 @@
+QIDI Box firmware — authorship, provenance and licence
+=======================================================
+
+This repository is free software under the GNU General Public License,
+version 3. The full text is in LICENSE.
+
+Why GPLv3
+---------
+
+The QIDI Box runs Klipper. Klipper is licensed under the GNU GPL version 3,
+and this firmware is built from Klipper's micro-controller sources and links
+Klipper code. Everything here is therefore a derivative work of Klipper and is
+distributed under the same licence. No other licence could be applied to it.
+
+That cuts both ways, and deliberately so. Anyone, including QIDI Technology,
+may use, study, modify and redistribute this work — and anyone who
+redistributes it, or a firmware image built from it, must do so under GPLv3 and
+must make the corresponding source available to the people they give it to.
+
+Copyright
+---------
+
+Klipper, and the upstream files under klipper/ other than the modifications
+described below:
+    Copyright (C) Kevin O'Connor <kevin@koconnor.net> and the Klipper
+    contributors. GNU GPL version 3. See klipper/COPYING.
+
+The QIDI Box modules under src/, the modifications to the upstream files under
+klipper/, the defect fixes, the build script, the documentation and the CI
+configuration, as expressions written for this repository:
+    Copyright (C) 2026 zombu4. GNU GPL version 3.
+
+Provenance of the Box modules
+-----------------------------
+
+The six Box modules under src/, and the modifications marked in the upstream
+files, describe the behaviour of QIDI's shipped Box firmware
+(QD_MAX4_BOX_02.03.01.21, build 20260124). They were written by reading that
+firmware image: each one carries, in its comments, the address in the image
+that is the evidence for what it does.
+
+Copyright in QIDI's own original code remains with QIDI Technology Co., Ltd.
+Nothing in this repository transfers it, and no QIDI firmware image is
+distributed here. What is published is the source written in this repository to
+describe and to correct that behaviour.
+
+Because QIDI's Box firmware is itself built from Klipper, it is a GPLv3
+derivative work, and the GPL obliges whoever distributes it to offer its
+corresponding source under the same terms.
+
+Third-party material
+--------------------
+
+klipper/lib/ contains vendor and third-party sources used by the build (CMSIS
+core headers, the STM32F4 device headers, kconfiglib, fast-hash). Each carries
+its own copyright notice and licence, which apply to it; kconfiglib's licence is
+in klipper/lib/kconfiglib/LICENSE.txt.
+
+No warranty
+-----------
+
+This software is provided without warranty of any kind, as set out in sections
+15 and 16 of the GNU GPL version 3. Flashing firmware to a device is done at
+your own risk. An interrupted or incorrect flash can leave a Box that no longer
+starts and needs recovery over its bootloader or SWD.

@@ -1,0 +1,54 @@
+#
+# Build configuration for the QIDI Box micro-controller firmware
+# 02.03.01.21, every line read out of the image or its protocol dictionary.
+#
+# This file is the input to Klipper's Kconfig, not the finished .config:
+# copy it to .config and run "make olddefconfig" to have Kconfig fill in
+# every symbol these imply. Only the symbols below are evidence; everything
+# olddefconfig adds is an upstream default for this board.
+#
+# Evidence, symbol by symbol:
+#
+#   CONFIG_MACH_STM32F401        dictionary: MCU = stm32f401xc. Also fixes
+#                                CLOCK_FREQ to 84000000 through the Kconfig
+#                                default at src/stm32/Kconfig:218, which is
+#                                the dictionary's CLOCK_FREQ exactly.
+#   CONFIG_STM32_CLOCK_REF_8M    the image writes PLLCFGR = 0x07412a04, so
+#                                PLLM = 4; upstream's stm32f4 clock setup uses
+#                                pll_base = 2 MHz for this part, so
+#                                CONFIG_CLOCK_REF_FREQ / 2000000 = 4 and the
+#                                crystal is 8 MHz. The dictionary's
+#                                RESERVE_PINS_crystal = PH0,PH1 confirms an
+#                                external crystal rather than the internal
+#                                oscillator.
+#   CONFIG_STM32_FLASH_START_8000 the image links at 0x08008000 (its own
+#                                flash-range words resolve there);
+#                                src/stm32/Kconfig:320 (symbol) and :355
+#                                (address mapping).
+#   CONFIG_STM32_USB_PA11_PA12   USB on PA11/PA12 (dictionary
+#                                RESERVE_PINS_USB); it selects the promptless
+#                                USBSERIAL.  The image holds a USB CDC device
+#                                descriptor at 0x0801024c and the OTG_FS
+#                                vector (index 83) points into the image at
+#                                0x0800ed48.
+#   CONFIG_INITIAL_PINS          dictionary, verbatim.
+#   CONFIG_LOW_LEVEL_OPTIONS     needed for the three symbols above to be
+#                                settable at all; it gates their menus.
+#
+# Not configurable, and so not listed: the compiled file set. QIDI dropped the
+# LCD and external-sensor modules by editing src/Makefile, because for
+# CONFIG_MACH_STM32F401 the WANT_* symbols have no prompt and default to y.
+# See the comment in src/Makefile.
+#
+# USB ids are upstream's own defaults (idVendor 0x1d50, idProduct 0x614e in
+# the descriptor at 0x0801024c), so no override is needed. The product string
+# is QIDI's and is a source change in src/generic/usb_cdc.c, not a Kconfig
+# value.
+#
+CONFIG_LOW_LEVEL_OPTIONS=y
+CONFIG_MACH_STM32=y
+CONFIG_MACH_STM32F401=y
+CONFIG_STM32_CLOCK_REF_8M=y
+CONFIG_STM32_FLASH_START_8000=y
+CONFIG_STM32_USB_PA11_PA12=y
+CONFIG_INITIAL_PINS="!PA1,!PA2,!PB4,!PB5,!PA14,!PA15,!PC4,!PC5"
