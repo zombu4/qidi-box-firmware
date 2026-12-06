@@ -7,8 +7,40 @@ The Box is an STM32F401xC running Klipper, with six QIDI modules on top: auto-fe
 extensions, interrupt buttons, static outputs, EXTI dispatch and an FM17550 RFID reader.
 
 `BOX_VARIANT=fixed ./build.sh` builds the firmware, `klipper/out-fixed/klipper.bin`, which
-reports its USB product string as `QIDI_BOX_V2_1.2.1-F4`. The prebuilt image is on the
+reports its USB product string as `QIDI_BOX_V2_1.2.1-F5`. The prebuilt image is on the
 [releases page](../../releases).
+
+## Updating both Boxes
+
+Linux or macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/zombu4/qidi-box-firmware/main/install.sh | bash
+```
+
+Windows PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/zombu4/qidi-box-firmware/main/install.ps1 | iex
+```
+
+It asks for the printer's IP address, SSH user and password, and remembers them (password in
+the system keyring, or in a file readable only by you where there is none). After that, run
+`qidi-box-update` to update to the newest release; `--dry-run` checks everything and changes
+nothing.
+
+What it does: downloads the newest release and checks every file against its `SHA256SUMS`;
+refuses while the printer is printing, paused or busy; stops the printer's services; flashes
+box2 and then box1 on the printer with `tools/box_flash.py`, accepting a Box only when the
+flash succeeded and the restarted Box reports the image's own identify data; points `box.cfg` at the Boxes' new USB
+names; starts the services and waits for Klipper. On a failure it points `box.cfg` at whichever
+Boxes are on USB, puts the printer back into service and prints the recovery steps — except
+while a flash may still be running, when it leaves the services stopped and says so, because
+the printer's own client must not meet a Box mid-flash. Needs Python 3.8 or newer on your computer.
+Tested from macOS; the Linux and Windows paths are written but have not been run there yet.
+
+The one-liner trusts this repository and GitHub's TLS; everything it downloads after that is
+checked against the release's checksums.
 
 The default `./build.sh` builds the same tree with the fixes switched off. That is a
 development reference for comparing behaviour; it is **not** QIDI's shipped image and is not a
@@ -23,15 +55,15 @@ Addresses and the machine code behind each entry are in [DEFECTS.md](DEFECTS.md)
 | **A** | A move-queue overflow returned with `PRIMASK` still set. Every interrupt stayed masked, so the Box stopped answering USB and vanished from the host with no reason reported — while the main loop kept kicking the watchdog, so it never reset either. The auto-feed queues moves the host does not know about, so the host's `move_count` budget cannot prevent it. | The queue is split by construction: auto-feed draws from its own pool, every entry returns to the pool it came from, and the host is told the size of its own pool only. A feed starts only with a full pool. An empty pool is reported as `MCB_ERROR code=9`. `move_alloc` waits with interrupts open and never in interrupt context. |
 | **B** | The shutdown handler ran its restore block outside the `foreach_oid` loop, with the loop variable at zero: it read through NULL and could loop back into itself, ending in a watchdog reset instead of a reported reason. | The restore runs per oid, inside the loop. Shutdowns report their cause. |
 | **C** | One card write set an authentication-skip flag that nothing ever cleared, so every later RFID read ran unauthenticated until the Box was reset. | The flag is cleared after the write it belongs to. |
-| **D** | RFID replies carried the previous card's bytes, or a stale length; the transceive helper copied as many bytes as the reader's FIFO reported into 2–16 byte buffers; a dead register still passed the presence check. | Buffers are cleared and lengths set on every path, reads are bounded to the caller's buffer, the SAK is checked, and the presence check tests both registers. |
-| **E** | Auto-feed: `mcb_query` deleted the feed timer without re-arming it, killing a running feed; the `v == 0` and `lmax == 0` paths reported no error; `v`, `a` and `lmax` had no upper bound; one shared set of saved-stepper globals meant a second oid corrupted the first one's restore state. | The timer is re-armed, every error path sends `MCB_ERROR`, the parameters are bounded, and the saved state is per oid. |
-| **F** | `get_last_step_dir` returned the *next* direction and sent no response at all; `stepper_abort` left `position` over-reported and the waketime stale; `check_queue_empty` reported empty while the loaded move was still stepping. | The correct flag is returned and answered, `stepper_abort` corrects the position and sets the needs-reset flag, and the emptiness test covers the loaded move. |
-| **G** | The EXTI tables were indexed by pin number within the port, so PA3 and PB3 both claimed line 3 and the second configuration silently disabled the first. The press count was cleared with interrupts enabled, losing presses. `config_irq_button` never called `oid_alloc`. | Line ownership is per port, the count is cleared with interrupts masked, duplicate oids are counted and warned about rather than refused, and a shutdown handler disables EXTI. |
-| **H** | A static output held its level through a shutdown — nothing de-energised it. | A shutdown handler returns the pin to its default. |
-| **I** | `reset_reason_get` never wrote RMVF, so the reset flags accumulated and the answer described everything since the Box was last unplugged, not the last reset. | The flags are cleared once they have been read. |
+| **D** | RFID replies carried the previous card's bytes, or a stale length; the transceive helper copied as many bytes as the reader's FIFO reported into 2–16 byte buffers; a dead register still passed the presence check. | Every failure answers zeroed data with a set length, and a success needs a selected, authenticated and read tag; reads are bounded to the caller's buffer. A SAK answer of the wrong length is counted (`sak=`), not acted on. The presence check is still the stock one, so a single dead register still passes it; a reader fault is now caught and recovered. |
+| **E** | Auto-feed: `mcb_query` deleted the feed timer without re-arming it, killing a running feed; the `v == 0` and `lmax == 0` paths reported no error; `v`, `a` and `lmax` had no upper bound; one shared set of saved-stepper globals meant a second oid corrupted the first one's restore state. | The timer is re-armed, every error path sends `MCB_ERROR`, the parameters are bounded, and the saved state is per oid. At the end of a feed the stepper's clock is restored as soon as it is idle, also while the previous report is still being sent; steps still queued are dropped only after 10 s (was 2 s), and `MCB_DONE` counts only steps that moved. |
+| **F** | `get_last_step_dir` returned the *next* direction and sent no response at all; `stepper_abort` left `position` over-reported and the waketime stale; `check_queue_empty` reported empty while the loaded move was still stepping. | The correct flag is returned and answered, `stepper_abort` corrects the position and frees every queued move (it does not set the needs-reset flag, which would silently discard the host's next `queue_step`), and the emptiness test covers the loaded move. |
+| **G** | The EXTI tables were indexed by pin number within the port, so PA3 and PB3 both claimed line 3 and the second configuration silently disabled the first. The press count was cleared with interrupts enabled, losing presses. `config_irq_button` never called `oid_alloc`. | The STM32 has one EXTI line per pin number, so two such buttons cannot both work; a second pin on an occupied line is now reported (`EXTI line N reassigned`) instead of silent. The count is cleared with interrupts masked, duplicate oids are warned about rather than refused, and a shutdown handler masks every configured EXTI line. |
+| **H** | A static output ignored its `default_value`, `max_duration` and `clock`: it switched the moment the command arrived and held its level through a shutdown. Used by QIDI's air-core heater module. | The change is scheduled for its clock, a pin left away from its default past `max_duration` returns to it and is counted (`sout=`/`soid=`), and a shutdown handler returns every static output to its default. |
+| **I** | `reset_reason_get` never wrote RMVF, so the reset flags accumulated and the answer described everything since the Box was last unplugged, not the last reset. | **Not fixed.** `RCC->CSR` is captured once at boot and reported from that copy, but RMVF is still not written, so the flags still accumulate until a power-on reset. Clearing them is held back because it is not established whether QIDI's bootloader reads them. |
 | **J** | Three timing faults that upstream Klipper reports were replaced by silent clamps: a timer scheduled into the past, a reschedule far behind, and a soft-I²C NACK that let the transfer continue and still reported success. | Each is reported and counted; the NACK fails the transfer. |
 | **K** | A timed-out hardware I²C transfer was reported as a success: `command_i2c_read` answered with an uninitialised stack buffer, and `modify_bits` wrote that buffer back to the device. | The failure reaches the host. A slave holding SDA low is recovered by a bus clear (`clr=`, `clrs=`). |
-| **M** | `max_duration` did nothing on a hardware-PWM output: once the host stopped queueing updates the last value stayed applied for as long as the Box had power. A late soft-PWM update shut the Box down instead — the failure that stops a print with "Missed scheduling of next digital out event". | A late refresh puts the pin to its default (heater off), counts it (`dout=`/`doid=`, `pwm=`/`poid=`) and applies the next update. The hard-PWM safety timeout is armed as upstream arms it. |
+| **M** | `max_duration` did nothing on a hardware-PWM output: once the host stopped queueing updates the last value stayed applied for as long as the Box had power. A late soft-PWM update shut the Box down instead — the failure that stops a print with "Missed scheduling of next digital out event". | A late refresh puts the pin to its default (heater off), counts it (`dout=`/`doid=`, `pwm=`/`poid=`) and applies the next update. The hard-PWM safety timeout is armed as upstream arms it. The host's 5 s window is raised to 10 s on the Box, so a busy printer does not drop the heater; over-temperature protection is the Box's own thermistor range check, whose limit the printer sends at start-up (130 °C in its `box.cfg`) and which keeps working when the host goes quiet. |
 | **N** | The RFID transceive wait had no counter and no time limit, and never tested the chip's error bit. With an unresponsive reader it spun inside a task, stopping the watchdog kick with it, so the Box took a watchdog reset. | The wait is bounded, with a limit that stays correct across the 32-bit clock wrap. |
 
 `L` needs no fix: `sensor_bulk_status` and `sensor_bulk_data` are declared in the protocol
@@ -46,7 +78,7 @@ The command set, and the meaning of every stock response, is unchanged. One resp
 
 ### Version reported to the printer
 
-The fixed build reports `QIDI_BOX_V2_1.2.1-F4`, so the settings menu shows `02.03.01.21-F4`.
+The fixed build reports `QIDI_BOX_V2_1.2.1-F5`, so the settings menu shows `02.03.01.21-F5`.
 `qidiclient` compares the four numbers with its newest Box update file and re-flashes a Box that
 differs; it parses each field with `std::stoi`, which stops at the `-`, so the numbers still
 match and the stock image is not pushed back. Because `qidiclient` writes `box.cfg` from the
@@ -66,14 +98,16 @@ CROSS_PREFIX=... BOX_VARIANT=fixed ./build.sh
 Unpack the toolchain into `./toolchain/` instead and `./build.sh` finds it. The release is at
 <https://developer.arm.com/downloads/-/gnu-rm>.
 
-CI builds both variants from a clean checkout on every push, and attaches them to a release on
-a `v*` tag.
+CI builds both variants from a clean checkout on every push. On a `v*` tag it publishes a
+release with the fixed image, `tools/update_boxes.py`, `tools/box_flash.py` and their
+`SHA256SUMS`.
 
 ## Flashing
 
-The Box is flashed from the printer over QIDI's bootloader protocol, or over SWD. Keep a copy of
-the image currently on the Box. A Box that does not come back is recovered through its
-bootloader or with an SWD probe.
+The Box is flashed from the printer over QIDI's bootloader protocol (`tools/box_flash.py`,
+which `qidi-box-update` runs for you), or over SWD. A Box that does not come back is
+recovered through its bootloader (`box_flash.py --boot-port`) or with an SWD probe; QIDI's own
+Box image is in `/home/qidi/update/` on the printer.
 
 Flashing firmware to a device is done at your own risk.
 
@@ -81,6 +115,9 @@ Flashing firmware to a device is done at your own risk.
 
 ```
 build.sh      builds either variant
+install.sh    one-line installer of the updater (Linux, macOS)
+install.ps1   one-line installer of the updater (Windows)
+tools/        update_boxes.py (the updater) and box_flash.py (per-Box flasher, runs on the printer)
 src/          the six QIDI Box modules
 klipper/      upstream Klipper (ae227d485cda) with the Box modifications
 DEFECTS.md    the defects, with addresses

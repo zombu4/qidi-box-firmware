@@ -24,9 +24,30 @@
 // two commands below - so a static_out pin keeps whatever level it last
 // had across an MCU shutdown.
 
+// Defect H (DEFECTS.md) is the three omissions points 2 and 3
+// below describe: default_value and max_duration are dropped, clock is
+// ignored, and there is no shutdown handler.  Change D of 2026-12-06 fixes
+// all three in the fixed build.  Everything below #if CONFIG_QIDI_BOX_FIXES
+// is the fix; the #else arm is the recovered stock code, unchanged, so the
+// stock variant stays the reference image it is meant to be.
+//
+// Nothing on this printer configures a static output today: static_out
+// appears nowhere in klippy.log, and the only host module that names it,
+// heater_air_core.so, is not loaded and is in no config file.  The fix
+// therefore removes a latent hazard rather than changing observed
+// behaviour, and it is written to follow the conventions of the object it
+// parallels (upstream digital_out) exactly rather than invent its own.
+
 #include "basecmd.h" // oid_alloc
 #include "board/gpio.h" // gpio_out_setup
 #include "command.h" // DECL_COMMAND
+#include "autoconf.h" // CONFIG_QIDI_BOX_FIXES
+#if CONFIG_QIDI_BOX_FIXES
+#include "board/misc.h" // timer_read_time
+#include "compiler.h" // container_of
+#include "sched.h" // sched_add_timer
+#include "box_fixes.h" // box_faults, box_floor_max_duration
+#endif
 
 
 /****************************************************************
@@ -89,6 +110,185 @@
 // price is that the host cannot time the change: the pin flips whenever
 // the command is parsed, with no relation to the clock it passes.
 
+#if CONFIG_QIDI_BOX_FIXES
+
+/****************************************************************
+ * Change D of 2026-12-06: defect H
+ ****************************************************************/
+
+// The object of the fixed build.  It is a fixed-build-only type, so its
+// size is free; the 12-byte stock layout is reproduced in the #else arm.
+// It is upstream digital_out_s minus the move queue and the soft-PWM
+// cycle, which static_out does not have and which this change does not
+// add: the point of the command is that it never needs a move slot.
+struct static_out_s {
+    struct timer time;
+    struct gpio_out pin;
+    uint32_t max_duration;      // 0 means "no limit"; floored by change A
+    uint32_t end_time;          // when the max_duration window runs out
+    uint32_t next_clock;        // clock of the one queued change
+    uint8_t oid;                // for the sout= / soid= report
+    uint8_t flags;
+    uint8_t pending_on;         // level the queued change will write
+};
+
+enum {
+    SOF_ON = 1,                 // the pin is driven high right now
+    SOF_DEFAULT_ON = 2,         // default_value is high
+    SOF_PENDING = 4,            // next_clock / pending_on hold a change
+    SOF_CHECK_END = 8,          // end_time holds an armed window
+};
+
+// Set time.waketime to whichever of the queued change and the window end
+// comes first, and say whether the timer has to stay in the list at all.
+static uint_fast8_t
+static_out_arm(struct static_out_s *so)
+{
+    uint8_t flags = so->flags;
+    if (flags & SOF_PENDING) {
+        so->time.waketime = (flags & SOF_CHECK_END)
+                            && timer_is_before(so->end_time, so->next_clock)
+                            ? so->end_time : so->next_clock;
+        return SF_RESCHEDULE;
+    }
+    if (flags & SOF_CHECK_END) {
+        so->time.waketime = so->end_time;
+        return SF_RESCHEDULE;
+    }
+    return SF_DONE;
+}
+
+// Drive the pin to 'on', recompute the flags, and arm the max_duration
+// window when that leaves the pin away from its default.  SOF_PENDING is
+// carried through untouched, so a change still queued behind this one is
+// not lost.  This is the body of upstream command_update_digital_out,
+// which is the behaviour a static output should have had.
+static uint_fast8_t
+static_out_apply(struct static_out_s *so, uint8_t on)
+{
+    uint8_t keep = so->flags & (SOF_DEFAULT_ON | SOF_PENDING);
+    gpio_out_write(so->pin, on);
+    so->flags = keep | (on ? SOF_ON : 0);
+    if (!on != !(keep & SOF_DEFAULT_ON) && so->max_duration) {
+        so->flags |= SOF_CHECK_END;
+        so->end_time = timer_read_time() + so->max_duration;
+    }
+    return static_out_arm(so);
+}
+
+// The object's own timer.  It serves two events, and when both are due the
+// window wins: a pin held away from its default past its window must go to
+// the default even if the host has a later change queued for it.
+//
+// The window running out is NOT a shutdown.  That is the rule the whole
+// fixed build follows for a late or missing host command (defect A and the
+// soft/hard PWM safe ends in gpiocmds.c and pwmcmds.c): drive the pin to
+// its safe level, count the event, and carry on, because a shutdown here
+// would stop a print over a filament box.
+static uint_fast8_t
+static_out_event(struct timer *t)
+{
+    struct static_out_s *so = container_of(t, struct static_out_s, time);
+    uint8_t flags = so->flags;
+    if ((flags & SOF_CHECK_END)
+        && (!(flags & SOF_PENDING)
+            || !timer_is_before(so->next_clock, so->end_time))) {
+        uint8_t default_on = flags & SOF_DEFAULT_ON;
+        gpio_out_write(so->pin, default_on);
+        so->flags = (flags & SOF_PENDING) | default_on
+                    | (default_on ? SOF_ON : 0);
+        box_faults.sout_late++;
+        box_faults.sout_late_oid = so->oid;
+        return static_out_arm(so);
+    }
+    so->flags = flags & ~SOF_PENDING;
+    return static_out_apply(so, so->pending_on);
+}
+
+// Configure a static output pin.
+//
+// Argument order as in the stock handler and in upstream
+// config_digital_out: gpio_out_setup before oid_alloc, so the pin is
+// driven to 'value' even if oid_alloc then shuts down.
+//
+// Fixes the first half of defect H: default_value (args[3]) and
+// max_duration (args[4]) are stored instead of dropped.  The window is not
+// armed here, exactly as upstream config_digital_out does not arm it; only
+// a queue_static_out that moves the pin away from its default arms one.
+void
+command_config_static_out(uint32_t *args)
+{
+    struct gpio_out pin = gpio_out_setup(args[1], !!args[2]);
+    struct static_out_s *so = oid_alloc(args[0], command_config_static_out
+                                        , sizeof(*so));
+    so->pin = pin;
+    so->oid = args[0];
+    so->time.func = static_out_event;
+    so->max_duration = box_floor_max_duration(args[4]);
+    so->flags = (args[2] ? SOF_ON : 0) | (args[3] ? SOF_DEFAULT_ON : 0);
+}
+DECL_COMMAND(command_config_static_out, "config_static_out oid=%c pin=%u"
+             " value=%c default_value=%c max_duration=%u");
+
+// Set a static output pin at a given clock.
+//
+// Fixes the second half of defect H: clock (args[1]) is honoured.  A clock
+// still ahead schedules the change on the object's own timer; a clock that
+// has already passed is applied at once, which is the treatment every
+// other late command gets in the fixed build.
+//
+// One pending change per object, and a newer one replaces it.  The object
+// has no move queue to hold a second entry, and queue_static_out has no
+// reply, so the host cannot be told that a change was superseded; dropping
+// the newer value would leave the pin at the older one, which is worse.
+//
+// sched_del_timer runs before any waketime write, so a timer already in
+// the scheduler's list is never re-linked while it is queued - the rule
+// gpiocmds.c and box_autofeed.c already follow.
+void
+command_queue_static_out(uint32_t *args)
+{
+    struct static_out_s *so = oid_lookup(args[0], command_config_static_out);
+    uint32_t clock = args[1];
+    uint8_t on = !!args[2];
+    uint_fast8_t res;
+
+    sched_del_timer(&so->time);
+    if (timer_is_before(timer_read_time(), clock)) {
+        so->next_clock = clock;
+        so->pending_on = on;
+        so->flags |= SOF_PENDING;
+        res = static_out_arm(so);
+    } else {
+        so->flags &= ~SOF_PENDING;
+        res = static_out_apply(so, on);
+    }
+    if (res == SF_RESCHEDULE)
+        sched_add_timer(&so->time);
+}
+DECL_COMMAND(command_queue_static_out,
+             "queue_static_out oid=%c clock=%u on_ticks=%u");
+
+// Shutdown handler, the third half of defect H: every static output goes to
+// its default_value, as upstream digital_out_shutdown does.  The objects
+// are walked with foreach_oid and never with oid_lookup: oid_lookup calls
+// shutdown() when the type does not match, and a shutdown handler that can
+// itself shut down is a fault loop.
+void
+static_out_shutdown(void)
+{
+    uint8_t i;
+    struct static_out_s *so;
+    foreach_oid(i, so, command_config_static_out) {
+        uint8_t default_on = so->flags & SOF_DEFAULT_ON;
+        gpio_out_write(so->pin, default_on);
+        so->flags = default_on ? SOF_ON | SOF_DEFAULT_ON : 0;
+    }
+}
+DECL_SHUTDOWN(static_out_shutdown);
+
+#else // !CONFIG_QIDI_BOX_FIXES
+
 // The recovered object.  Field offsets: pin at 0x00 (regs 0x00, bit
 // 0x04); total size 12.
 struct static_out_s {
@@ -137,3 +337,5 @@ command_queue_static_out(uint32_t *args)
 }
 DECL_COMMAND(command_queue_static_out,
              "queue_static_out oid=%c clock=%u on_ticks=%u");
+
+#endif // CONFIG_QIDI_BOX_FIXES

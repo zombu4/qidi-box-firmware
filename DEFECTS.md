@@ -264,6 +264,16 @@ and that works before `finalize_config`. The price is that the pin holds its lev
 a shutdown, because neither command is marked as runnable in shutdown and there is no
 shutdown handler.
 
+Static outputs are used by QIDI's air-core heater module (`heater_air_core`), not by the
+standard Max 4 configuration.
+
+**Fix** (`src/box_static_out.c`, fixed build only): `default_value` and `max_duration` are
+stored; `queue_static_out` schedules the change for its `clock` on the object's own timer,
+or applies it at once when the clock has passed; a newer change replaces one still pending.
+When the pin is left away from its default for longer than `max_duration`, it goes to the
+default and the event is counted (`sout=`/`soid=` in `box_fault3`) — no shutdown. A
+shutdown handler returns every static output to its default. Still no move slot is used.
+
 ## I. The reset flags are never cleared
 
 `command_reset_reason_get`, `0x0800d46c`, reads `RCC->CSR` (RCC base `0x40023800` from the

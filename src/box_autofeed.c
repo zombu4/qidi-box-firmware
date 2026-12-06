@@ -280,7 +280,19 @@ uint32_t mcb_host_last_clock;        // 0x200003bc
 #define MCB_RESERVED_SLOTS 32         // entries of one feed's own move pool (v3-1)
 #define MCB_PUSH_MAX       16         // chunks pushed per timer tick
 #define MCB_EDGE_MAX_RATE  (MCB_CLOCK_FREQ / 175) // 175 ticks: shortest step interval, stepper.c
-#define MCB_WAIT_TICKS     (2 * MCB_CLOCK_FREQ)   // bound of every wait for an idle stepper
+#define MCB_WAIT_TICKS     (2 * MCB_CLOCK_FREQ)   // bound of the ARMED start wait
+// Change B of 2026-12-06: the FINISHING / ABORTING bound is its own
+// constant.  The two waits are unrelated and had only shared a name: the
+// ARMED wait at mcb_event's MCB_ARMED case decides how long a start waits
+// before it reports BUSY or NOPOOL and nothing is thrown away when it
+// expires, while this one is the point at which steps still queued on the
+// stepper are dropped.  A feed keeps at most MCB_RESERVED_SLOTS chunks of
+// MCB_CHUNK_TICKS queued, about 1.28 s of motion, so 10 s expires only on a
+// stepper that is genuinely stuck and never on one that is merely slow -
+// the owner's condition that no change may be able to cut a print short.
+// Each wait has its own wait_start, set when its state is entered, so the
+// two bounds are independent.
+#define MCB_FINISH_WAIT_TICKS (10 * MCB_CLOCK_FREQ)
 // v3-5: MCB_REP_IDLE reports the disarm by host silence (MCB_STATE 0).
 // Design v4 item 4 (G1-3, V-2): MCB_REP_ARMED is the MCB_STATE 1 of
 // mcb_auto_start and of a re-arm after a preempt, sent by the report task
@@ -553,13 +565,24 @@ mcb_feed_queue(struct mcb_auto *m)
                 return;
             }
             if (ret == -2)
-                // review item 3: dropped by the stepper, credited as stock
+                // review item 3: dropped by the stepper; not counted (change C)
                 mcb_error(m, MCB_E_DISCARD);
             else
                 depth++;                  // the step is in the queue
             m->saved_step_clk = clk;
             m->sched_ticks += MCB_PRIME_TICKS;
-            m->steps += 1;
+            // Change C of 2026-12-06: a step the stepper refused never
+            // moved the motor, so it is not counted.  sched_ticks above
+            // still advances, so the feed's timeline and the FINISHING
+            // bound stay in step with the motion that did happen, and
+            // MCB_ERROR DISCARD is still reported either way.  This makes
+            // the two push paths agree with mcb_drop_queue, which already
+            // subtracts the steps it drops.  Safe to change because the
+            // host reads this counter nowhere: box_autofeed.so's string
+            // table has no "steps" entry for MCB_DONE and no "cycle" for
+            // MCB_QUERY's steps_cycle.
+            if (ret != -2)
+                m->steps += 1;
             m->primed = 1;
             m->skip_steps = 1;
             m->feed_flags = (m->feed_flags | MCB_F_PUSHED) & ~MCB_F_NOPOOL;
@@ -604,7 +627,7 @@ mcb_feed_queue(struct mcb_auto *m)
             return;
         }
         if (ret == -2)
-            // review item 3: dropped by the stepper, credited as stock
+            // review item 3: dropped by the stepper; not counted (change C)
             mcb_error(m, MCB_E_DISCARD);
         else
             depth++;                      // the chunk is in the queue
@@ -617,7 +640,10 @@ mcb_feed_queue(struct mcb_auto *m)
         m->skip_steps = 0;
         m->sched_ticks += (uint64_t)c->interval * count
                           + (int64_t)c->add * count * (count - 1) / 2;
-        m->steps += count;
+        // Change C of 2026-12-06: as for the lead-in step above, a chunk
+        // the stepper refused is not counted.
+        if (ret != -2)
+            m->steps += count;
         m->chunk_read++;
         pushes++;
     }
@@ -874,7 +900,8 @@ mcb_event_body(struct mcb_auto *m)
     case MCB_FINISHING:
     case MCB_ABORTING: {
         uint32_t t_now = timer_read_time();
-        int late = !timer_is_before(t_now, m->wait_start + MCB_WAIT_TICKS);
+        int late = !timer_is_before(t_now, m->wait_start
+                                           + MCB_FINISH_WAIT_TICKS);
         // Critique v4 #3: this feed's RUNNING (or the ARMED before it) not
         // sent yet also holds the DONE / ABORT back, so a short feed's
         // DONE never overtakes its own RUNNING.
@@ -889,11 +916,20 @@ mcb_event_body(struct mcb_auto *m)
         // stepper.  Without the lead-in step the feed never moved the
         // stepper's clock, so it is not restored (same guard as
         // mcb_stop_feed); the wait for an idle stepper stays.
-        int busy = !pending
-                   && (m->primed
-                       ? stepper_set_last_step_time(m->stepper_oid
-                                                    , m->saved_step_clk)
-                       : !stepper_is_idle(m->stepper_oid));
+        // Change B of 2026-12-06: computed unconditionally.  It used to read
+        // "!pending && (...)", which meant that on every tick with a report
+        // still queued neither the clock restore nor the idleness test was
+        // attempted at all - the opposite of what the comment above says.
+        // stepper_set_last_step_time refuses while the stepper still has
+        // moves, so an attempt made on such a tick either succeeds on an
+        // idle stepper or changes nothing.  Report order is untouched:
+        // 'pending' below still holds the finish back with no bound, because
+        // a DONE or ABORT must leave before the next ARMED (see the comment
+        // at mcb_auto_start and mcb_preempt_stepper).
+        int busy = m->primed
+                   ? stepper_set_last_step_time(m->stepper_oid
+                                                , m->saved_step_clk)
+                   : !stepper_is_idle(m->stepper_oid);
         if (pending || (busy && !late)) {
             // previous report still pending, or the last steps still run
             m->time.waketime = t_now + MCB_FINISH_TICKS;

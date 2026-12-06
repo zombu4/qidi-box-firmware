@@ -14,8 +14,8 @@
 #   gcc: (GNU Arm Embedded Toolchain 10.3-2021.10) 10.3.1 20210824 (release)
 #   binutils: (GNU Arm Embedded Toolchain 10.3-2021.10) 2.36.1.20210621
 # so that release is what this builds with. A different gcc produces different
-# code; the firmware still builds and runs, but it is no longer the same
-# instructions as the stock image.
+# code; the firmware still builds and runs, but not with the same
+# instructions.
 #
 # The release is published at https://developer.arm.com/downloads/-/gnu-rm
 # (gcc-arm-none-eabi-10.3-2021.10). The CI workflow in .github/workflows
@@ -26,16 +26,16 @@
 #   ./build.sh                                            [extra make args]
 #   BOX_VARIANT=fixed ./build.sh                          [extra make args]
 #
-# BOX_VARIANT selects the image: "stock" (the default) builds the reference
-# image from .config.box into out/, exactly as before; "fixed" builds the
+# BOX_VARIANT selects the image: "stock" (the default) builds the tree with
+# the fixes switched off, a development reference that is not QIDI's shipped
+# image, from .config.box into out/; "fixed" builds the
 # QIDI Box defect fixes from .config.box-fixed into out-fixed/, after
 # checking that the symbol lines of .config.box-fixed are those of
 # .config.box plus the single line CONFIG_QIDI_BOX_FIXES=y (the comments
 # differ: the fixed file marks its last line as the build switch).
 #
 # With no CROSS_PREFIX the script looks for the toolchain unpacked into
-# recovered/toolchain/, and stops with an explanatory message if it is not
-# there.
+# ./toolchain/, and stops with an explanatory message if it is not there.
 
 set -eu
 

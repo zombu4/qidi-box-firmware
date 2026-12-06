@@ -40,6 +40,14 @@ struct box_fault_counts {
     uint32_t dfu_ignored;                    // critique #13: 1200-baud request
     uint32_t dout_late, pwm_late;            // v3-16: safe ends, soft/hard PWM
     uint8_t dout_late_oid, pwm_late_oid;     // v3-16: oid of the latest one
+    // Change D of 2026-12-06 (defect H): a static output whose max_duration
+    // window ran out, and the oid of the latest one.  Appended after the two
+    // uint8 oids, so every field above keeps the address nm reports for it.
+    // A separate counter rather than a reuse of dout_late: a static output is
+    // a different object type, and folding the two together would make the
+    // dout= / doid= report name an object that never had the fault.
+    uint32_t sout_late;
+    uint8_t sout_late_oid;
 };
 extern struct box_fault_counts box_faults;
 uint32_t box_fault_mcb_sum(void);
@@ -59,6 +67,39 @@ enum { MCB_E_START = 1, MCB_E_PROFILE, MCB_E_RATE, MCB_E_BUSY, MCB_E_STARVED
 // J: a clamp counts as a fault only when it moves the event by more than
 // the dispatcher's own busy window (TIMER_REPEAT_TICKS, 100 us).
 #define LATE_TICKS timer_from_us(100)
+
+// Change A of 2026-12-06: the Box's own floor on an output's dead-man
+// window (max_duration of config_digital_out and config_pwm_out).
+//
+// The window is not what protects the heater.  That is the Box's own ADC
+// range check (adccmds.c, try_shutdown("ADC out of range")) against the
+// 130 C maximum the printer gives the two heater-element thermistors; it
+// runs on the Box's own timer, so it still works when the host is silent.
+// The window only decides how long a silent host leaves a pin at its last
+// setting, and on this printer only a heater ever gets a non-zero value
+// (every other setup_max_duration caller in the host's klippy/extras
+// passes 0., which means "no limit" and is not raised here).  The host
+// asks for 5 s and refreshes at 3.75 s, which a busy host can miss.
+//
+// Why 10 s and not 20 s: times are compared as signed 32-bit tick counts
+// (timer_is_before), so what must stay below 2^31 ticks is the difference
+// of the two compared times, not the window on its own.  At 84 MHz that
+// leaves 25.57 s minus the window as headroom: 10 s leaves 15.57 s, more
+// than the window itself, while 20 s would leave only 5.57 s.  With 20 s a
+// host clock further behind than that flips the DF_CHECK_END compare in
+// digital_out_event, DF_SAFE_END is set, and the pin is held at its
+// current level for the rest of the window - a late command holding the
+// heater on, the very failure the floor exists to prevent.
+#define BOX_MIN_MAX_DURATION (10u * CONFIG_CLOCK_FREQ)
+
+// 0 keeps its meaning, "no limit", and is never raised.
+static inline uint32_t
+box_floor_max_duration(uint32_t max_duration)
+{
+    if (max_duration && max_duration < BOX_MIN_MAX_DURATION)
+        return BOX_MIN_MAX_DURATION;
+    return max_duration;
+}
 
 // J (sched_add_timer, image 0x08008254): late = now - waketime.  The
 // maximum is tracked on every clamp, the counter only above LATE_TICKS.

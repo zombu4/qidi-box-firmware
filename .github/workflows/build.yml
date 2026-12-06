@@ -91,8 +91,12 @@ jobs:
           # reference with the fixes switched off; it is not QIDI's shipped image
           # and is not a way back to stock, so shipping it would mislead.
           cp artifacts/box-firmware-fixed/box-fixed.bin release/
+          # The updater and the per-Box flasher it runs on the printer are
+          # published beside the image, so qidi-box-update can check every
+          # file it downloads against this release's SHA256SUMS.
+          cp tools/update_boxes.py tools/box_flash.py release/
           cd release
-          sha256sum box-fixed.bin | tee SHA256SUMS
+          sha256sum box-fixed.bin update_boxes.py box_flash.py | tee SHA256SUMS
 
       - name: Publish release
         env:
@@ -106,5 +110,11 @@ jobs:
           \`box-fixed.bin\` is the Box firmware with the defect fixes compiled in. Its
           sha256 is in SHA256SUMS.
 
+          To update both Boxes from Linux or macOS:
+          \`curl -fsSL https://raw.githubusercontent.com/zombu4/qidi-box-firmware/main/install.sh | bash\`
+          From Windows PowerShell:
+          \`irm https://raw.githubusercontent.com/zombu4/qidi-box-firmware/main/install.ps1 | iex\`
+
           Flashing firmware to a device is done at your own risk; see NOTICE." \
-            release/box-fixed.bin release/SHA256SUMS
+            release/box-fixed.bin release/update_boxes.py release/box_flash.py \
+            release/SHA256SUMS

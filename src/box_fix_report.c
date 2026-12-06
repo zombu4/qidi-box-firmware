@@ -31,11 +31,12 @@ extern uint32_t _stack_start;
 // encoder maxima of compile_time_request.c: box_fault 47 bytes (8 x %u),
 // box_fault2 57 bytes (10 x %u: 42 measured for 7, plus 5 per %u), plus 64,
 // the largest encoder maximum of any reply, so a reply produced in the
-// same pass still fits.  box_fault3 (9 x %u, 5 + 2 + 45 = 52 bytes) and
-// the one-time stack warning (2 x %u, 17 bytes) go out in the next pass
-// against REPORT_ROOM3.
+// same pass still fits.  box_fault3 and the one-time stack warning
+// (2 x %u, 17 bytes) go out in the next pass against REPORT_ROOM3.
+// Change D of 2026-12-06 added sout= and soid= to box_fault3, so it is
+// 11 x %u, 5 + 2 + 55 = 62 bytes, where it was 9 x %u and 52.
 #define REPORT_ROOM (47 + 57 + 64)
-#define REPORT_ROOM3 (52 + 17 + 64)
+#define REPORT_ROOM3 (62 + 17 + 64)
 
 // Sum of all MCB_ERROR occurrences (codes 1..10).
 uint32_t
@@ -108,13 +109,16 @@ box_fault_report_task(void)
             output("!!warnning:stack used %u of %u bytes, guard band reached"
                    , used, CONFIG_STACK_SIZE);
         }
+        // sout= / soid= (change D of 2026-12-06): a static output whose
+        // max_duration window ran out, and the oid of the latest one.
         output("box_fault3 clrs=%u sda=%u sak=%u dfu=%u fmiss=%u dout=%u"
-               " doid=%u pwm=%u poid=%u"
+               " doid=%u pwm=%u poid=%u sout=%u soid=%u"
                , box_faults.i2c_clear_skip, box_faults.i2c_sda_low
                , box_faults.rfid_sak, box_faults.dfu_ignored
                , move_pool_in_use(), box_faults.dout_late
                , box_faults.dout_late_oid, box_faults.pwm_late
-               , box_faults.pwm_late_oid);
+               , box_faults.pwm_late_oid, box_faults.sout_late
+               , box_faults.sout_late_oid);
         return;
     }
     uint32_t now = timer_read_time();

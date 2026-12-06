@@ -125,10 +125,11 @@ $(OUT)%.o.ctr: $(OUT)%.o
 # protocol dictionary klipper.dict (the -t option passes the tool names whose
 # versions are recorded), then compile the generated C file.
 # BUILD_NOTE: with CONFIG_QIDI_BOX_FIXES the fixed build is marked in the
-# dictionary's build_versions ("... note: qidi-box-fixes-4", design v4); in
+# dictionary's build_versions ("... note: qidi-box-fixes-5"; v4 used
+# qidi-box-fixes-4); in
 # the stock build it is empty and buildcommands.py gets the arguments it
 # always got.
-BUILD_NOTE := $(if $(filter y,$(CONFIG_QIDI_BOX_FIXES)),--build-note qidi-box-fixes-4)
+BUILD_NOTE := $(if $(filter y,$(CONFIG_QIDI_BOX_FIXES)),--build-note qidi-box-fixes-5)
 $(OUT)compile_time_request.o: $(patsubst %.c, $(OUT)src/%.o.ctr,$(src-y)) ./scripts/buildcommands.py
 	@echo "  Building $@"
 	$(Q)cat $(patsubst %.c, $(OUT)src/%.o.ctr,$(src-y)) | tr -s '\0' '\n' > $(OUT)compile_time_request.txt

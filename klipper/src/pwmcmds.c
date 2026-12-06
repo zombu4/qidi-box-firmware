@@ -206,6 +206,12 @@ command_config_pwm_out(uint32_t *args)
 #endif
 #line 131
     p->max_duration = args[5];
+#if CONFIG_QIDI_BOX_FIXES
+    // Change A (2026-12-06): the hardware-PWM half of the same floor.  See
+    // BOX_MIN_MAX_DURATION in box_fixes.h and the note in
+    // command_config_digital_out.
+    p->max_duration = box_floor_max_duration(p->max_duration);
+#endif
     p->timer.func = pwm_event;
     move_queue_setup(&p->mq, sizeof(struct pwm_move));
 }

@@ -236,6 +236,15 @@ command_config_digital_out(uint32_t *args)
 #endif
 #line 155
     d->max_duration = args[4];
+#if CONFIG_QIDI_BOX_FIXES
+    // Change A (2026-12-06): raise the host's dead-man window to the Box's
+    // own floor of 10 s.  Written after the stock store, not instead of it,
+    // so the #line mapping of the stock build is untouched; the compiler
+    // folds the two stores into one.  See BOX_MIN_MAX_DURATION in
+    // box_fixes.h for why the window is not what protects the heater and
+    // why the floor is 10 s rather than 20 s.
+    d->max_duration = box_floor_max_duration(d->max_duration);
+#endif
     move_queue_setup(&d->mq, sizeof(struct digital_move));
 }
 DECL_COMMAND(command_config_digital_out,

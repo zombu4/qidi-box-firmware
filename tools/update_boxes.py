@@ -1,0 +1,1142 @@
+#!/usr/bin/env python3
+"""Update both QIDI Max 4 filament Boxes to the newest published firmware.
+
+Runs on Linux, macOS and Windows.  It asks for the printer's IP address, the
+SSH user name and the password, remembers them, and does everything else on
+its own: it downloads the newest release of the Box firmware, checks every
+file against the release's SHA256SUMS, logs in to the printer, refuses to do
+anything while a print is running, stops the printer's services, flashes
+box2 and then box1 with box_flash.py, points box.cfg at the Boxes' new
+USB names, and starts the services again.
+
+The Boxes are USB devices of the printer's own host board, not of this
+computer, so the flashing itself runs on the printer; this program drives it
+over SSH.
+
+Usage:
+    qidi-box-update                 update to the newest release
+    qidi-box-update --dry-run       check everything, change nothing
+    qidi-box-update --tag v1.1.0    use a given release
+    qidi-box-update --forget        delete the saved IP, user and password
+"""
+
+import argparse
+import datetime
+import fnmatch
+import getpass
+import hashlib
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import zlib
+
+REPO = "zombu4/qidi-box-firmware"
+API = "https://api.github.com/repos/%s/releases" % REPO
+APP = "qidi-box-update"
+IMAGE_ASSET = "box-fixed.bin"
+FLASHER_ASSET = "box_flash.py"
+SUMS_ASSET = "SHA256SUMS"
+
+SERVICES_STOP = ("qidi-client", "moonraker", "klipper")
+SERVICES_START = ("qidi-client", "moonraker", "klipper")
+# Remote paths, made absolute from the printer user's $HOME after login
+# (resolve_remote_paths).  Absolute because box.cfg belongs to root and is
+# written under sudo, where "~" would mean /root.  The work directory is in
+# the home directory, not /tmp, so box_flash.py and the image are still on
+# the printer after a reboot - when a Box stuck in its bootloader needs them.
+BOX_CFG_REL = "printer_data/config/box.cfg"
+BOX_CFG = None
+REMOTE_DIR = None
+BYID = "/dev/serial/by-id"
+BOX_LINK_PREFIX = "usb-Klipper_QIDI_BOX_"
+# The bootloader device names box_flash.py searches for (its BOOT_PATTERNS).
+BOOT_PATTERNS = ("usb-*_Virtual_ComPort_*", "usb-*MKS_COLOR*_BOOT*")
+QIDI_UPDATE_DIR = "/home/qidi/update"
+MOONRAKER = "http://localhost:7125"
+# box2 first: the order proved by hand on this printer.
+FLASH_ORDER = ("mcu_box2", "mcu_box1")
+PASSWORD_ENV = "QIDI_BOX_PASSWORD"
+
+
+class Stop(Exception):
+    """A refusal or failure, reported as one sentence, never a traceback."""
+
+
+# ------------------------------------------------------------ paths, log
+
+def config_dir():
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    else:
+        base = (os.environ.get("XDG_CONFIG_HOME")
+                or os.path.join(os.path.expanduser("~"), ".config"))
+    return os.path.join(base, APP)
+
+
+def cache_dir():
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    elif sys.platform == "darwin":
+        base = os.path.join(os.path.expanduser("~"), "Library", "Caches")
+    else:
+        base = (os.environ.get("XDG_CACHE_HOME")
+                or os.path.join(os.path.expanduser("~"), ".cache"))
+    return os.path.join(base, APP)
+
+
+def private_mkdir(path):
+    os.makedirs(path, exist_ok=True)
+    if os.name != "nt":
+        os.chmod(path, 0o700)
+
+
+class Log:
+    def __init__(self):
+        self.file = None
+        self.path = None
+
+    def open(self, path):
+        private_mkdir(os.path.dirname(path))
+        self.file = open(path, "a", encoding="utf-8")
+        self.path = path
+
+    def write(self, text, show=True):
+        if show:
+            print(text, flush=True)
+        if self.file is not None:
+            stamp = datetime.datetime.now().strftime("%H:%M:%S")
+            for line in text.splitlines() or [""]:
+                self.file.write("%s %s\n" % (stamp, line))
+            self.file.flush()
+
+    def close(self):
+        if self.file is not None:
+            self.file.close()
+            self.file = None
+
+
+LOG = Log()
+
+
+def say(text):
+    LOG.write(text)
+
+
+def note(text):
+    LOG.write(text, show=False)
+
+
+# ------------------------------------------------------ terminal prompts
+
+class Terminal:
+    """Prompts read from the terminal itself, never from stdin.
+
+    Under "curl ... | bash" the standard input is the pipe that carries the
+    installer, so a prompt on stdin would read script text.  On POSIX the
+    terminal is /dev/tty; on Windows the console is always the session's.
+    """
+
+    def __init__(self):
+        self.tin = None
+        self.tout = None
+        if os.name == "nt":
+            self.ok = True
+            return
+        try:
+            self.tin = open("/dev/tty", "r")
+            self.tout = open("/dev/tty", "w")
+            self.ok = True
+        except OSError:
+            self.ok = False
+
+    def ask(self, prompt, default=None):
+        if not self.ok:
+            raise Stop("no terminal to ask on; pass --ip and --user and set "
+                       "%s for the password" % PASSWORD_ENV)
+        shown = "%s [%s]: " % (prompt, default) if default else prompt + ": "
+        if os.name == "nt":
+            answer = input(shown)
+        else:
+            self.tout.write(shown)
+            self.tout.flush()
+            answer = self.tin.readline()
+            if not answer:
+                raise Stop("the terminal closed while asking for %s" % prompt)
+        answer = answer.strip()
+        return answer or (default or "")
+
+    def secret(self, prompt):
+        if not self.ok:
+            raise Stop("no terminal to ask on; set %s for the password"
+                       % PASSWORD_ENV)
+        if os.name == "nt":
+            return getpass.getpass(prompt + ": ")
+        # getpass reads /dev/tty itself when it can, which is what is needed.
+        return getpass.getpass(prompt + ": ", stream=self.tout)
+
+
+# --------------------------------------------- dependency bootstrapping
+
+def venv_python(venv):
+    if os.name == "nt":
+        return os.path.join(venv, "Scripts", "python.exe")
+    return os.path.join(venv, "bin", "python")
+
+
+def ensure_paramiko():
+    """Import paramiko, building a private venv for it on first use."""
+    try:
+        import paramiko  # noqa: F401
+        return
+    except ImportError:
+        pass
+    venv = os.path.join(cache_dir(), "venv")
+    py = venv_python(venv)
+    if os.environ.get("QIDI_BOX_UPDATE_IN_VENV") == "1":
+        raise Stop("paramiko is still missing inside %s; install it with: "
+                   "%s -m pip install paramiko" % (venv, py))
+    if not os.path.exists(py):
+        print("First run: setting up a private Python environment in %s"
+              % venv, flush=True)
+        try:
+            private_mkdir(os.path.dirname(venv))
+        except OSError as e:
+            raise Stop("cannot create %s (%s).  Install paramiko yourself "
+                       "with: %s -m pip install --user paramiko"
+                       % (os.path.dirname(venv), e, sys.executable))
+        r = subprocess.run([sys.executable, "-m", "venv", venv])
+        if r.returncode != 0 or not os.path.exists(py):
+            raise Stop("could not create a Python venv.  Install paramiko "
+                       "yourself with: %s -m pip install --user paramiko"
+                       % sys.executable)
+    r = subprocess.run([py, "-m", "pip", "install", "--quiet",
+                        "--disable-pip-version-check", "paramiko"])
+    if r.returncode != 0:
+        raise Stop("pip could not install paramiko into %s.  Run: %s -m pip "
+                   "install paramiko" % (venv, py))
+    # keyring is optional: without it the password goes into a 0600 file.
+    subprocess.run([py, "-m", "pip", "install", "--quiet",
+                    "--disable-pip-version-check", "keyring"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    env = dict(os.environ, QIDI_BOX_UPDATE_IN_VENV="1")
+    r = subprocess.run([py, os.path.abspath(__file__)] + sys.argv[1:],
+                       env=env)
+    sys.exit(r.returncode)
+
+
+# ---------------------------------------------------- saved credentials
+
+CONFIG_FILE = "config.json"
+KEYRING_SERVICE = APP
+
+
+def keyring_module():
+    try:
+        import keyring
+        from keyring.backends import fail
+        if isinstance(keyring.get_keyring(), fail.Keyring):
+            return None
+        return keyring
+    except Exception:
+        return None
+
+
+def load_config():
+    path = os.path.join(config_dir(), CONFIG_FILE)
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def write_private(path, text):
+    private_mkdir(os.path.dirname(path))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    if os.name != "nt":
+        os.chmod(path, 0o600)
+
+
+def saved_password(cfg):
+    kr = keyring_module()
+    if kr is not None and cfg.get("ip") and cfg.get("user"):
+        try:
+            pw = kr.get_password(KEYRING_SERVICE,
+                                 "%s@%s" % (cfg["user"], cfg["ip"]))
+            if pw:
+                return pw
+        except Exception:
+            pass
+    return cfg.get("password")
+
+
+def save_config(ip, user, password):
+    cfg = {"ip": ip, "user": user}
+    where = None
+    kr = keyring_module()
+    if kr is not None:
+        try:
+            kr.set_password(KEYRING_SERVICE, "%s@%s" % (user, ip), password)
+            where = "the system keyring"
+        except Exception:
+            where = None
+    if where is None:
+        cfg["password"] = password
+        where = ("%s (readable only by you, but not encrypted)"
+                 % os.path.join(config_dir(), CONFIG_FILE))
+    write_private(os.path.join(config_dir(), CONFIG_FILE),
+                  json.dumps(cfg, indent=2) + "\n")
+    return where
+
+
+def forget():
+    cfg = load_config()
+    kr = keyring_module()
+    if kr is not None and cfg.get("ip") and cfg.get("user"):
+        try:
+            kr.delete_password(KEYRING_SERVICE,
+                               "%s@%s" % (cfg["user"], cfg["ip"]))
+        except Exception:
+            pass
+    for name in (CONFIG_FILE, "known_hosts"):
+        try:
+            os.remove(os.path.join(config_dir(), name))
+        except FileNotFoundError:
+            pass
+    print("Saved IP, user, password and host key deleted.")
+
+
+# ------------------------------------------------------------ GitHub
+
+def http_get(url, accept="application/octet-stream"):
+    req = urllib.request.Request(url, headers={
+        "Accept": accept, "User-Agent": APP})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        raise Stop("GitHub answered %d for %s" % (e.code, url))
+    except (urllib.error.URLError, socket.timeout, OSError) as e:
+        raise Stop("cannot reach GitHub (%s): %s" % (url, e))
+
+
+def fetch_release(tag):
+    url = API + ("/tags/%s" % tag if tag else "/latest")
+    try:
+        rel = json.loads(http_get(url, "application/vnd.github+json"))
+    except ValueError:
+        raise Stop("GitHub returned something that is not JSON for %s" % url)
+    assets = {a["name"]: a["browser_download_url"]
+              for a in rel.get("assets", [])}
+    for name in (IMAGE_ASSET, FLASHER_ASSET, SUMS_ASSET):
+        if name not in assets:
+            raise Stop("release %s has no asset %s"
+                       % (rel.get("tag_name", "?"), name))
+    return rel["tag_name"], assets
+
+
+def parse_sums(text):
+    sums = {}
+    for line in text.splitlines():
+        m = re.match(r"^([0-9a-f]{64})\s+\*?(\S+)$", line.strip())
+        if m:
+            sums[m.group(2)] = m.group(1)
+    return sums
+
+
+def download_release(tag_wanted):
+    tag, assets = fetch_release(tag_wanted)
+    say("Release %s of %s" % (tag, REPO))
+    sums = parse_sums(http_get(assets[SUMS_ASSET]).decode("utf-8", "replace"))
+    dest = os.path.join(cache_dir(), "releases", tag)
+    private_mkdir(dest)
+    files = {}
+    for name in (IMAGE_ASSET, FLASHER_ASSET):
+        if name not in sums:
+            raise Stop("%s of release %s does not list %s"
+                       % (SUMS_ASSET, tag, name))
+        data = http_get(assets[name])
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != sums[name]:
+            raise Stop("%s downloaded with sha256 %s, but %s says %s; "
+                       "refusing" % (name, digest, SUMS_ASSET, sums[name]))
+        path = os.path.join(dest, name)
+        with open(path, "wb") as f:
+            f.write(data)
+        files[name] = (path, digest, data)
+        say("  %s: %d bytes, sha256 %s, matches %s"
+            % (name, len(data), digest, SUMS_ASSET))
+    return tag, files
+
+
+# ------------------------------------------------------ image analysis
+
+def image_product_string(data):
+    """The Box's USB product string, stored UTF-16LE in the image."""
+    found = []
+    for m in re.finditer(rb"(?:[\x20-\x7e]\x00){6,}", data):
+        s = m.group().decode("utf-16-le")
+        if "QIDI" in s and "BOX" in s:
+            found.append(s)
+    if len(found) != 1:
+        raise Stop("expected one USB product string in the image, found %d: "
+                   "%r" % (len(found), found))
+    return found[0]
+
+
+def image_build_versions(data):
+    """build_versions of the Klipper data dictionary embedded in the image.
+
+    Found the way box_flash.py finds it: a zlib stream that inflates to the
+    end of its stream into a JSON object with "config" and "commands".  The
+    build note in it (e.g. "note: qidi-box-fixes-5") is what tells one of our
+    builds from another; the dictionary's "version" and the USB product
+    string can stay the same across builds.
+    """
+    found = []
+    for off in range(len(data) - 1):
+        cmf, flg = data[off], data[off + 1]
+        if cmf != 0x78 or ((cmf << 8) | flg) % 31:
+            continue
+        d = zlib.decompressobj()
+        try:
+            text = d.decompress(data[off:])
+        except zlib.error:
+            continue
+        if not d.eof:
+            continue
+        try:
+            doc = json.loads(text.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if (isinstance(doc, dict) and isinstance(doc.get("config"), dict)
+                and isinstance(doc.get("commands"), dict)):
+            found.append(doc.get("build_versions"))
+    if len(found) != 1 or not found[0]:
+        raise Stop("expected one Klipper dictionary with build_versions in "
+                   "the image, found %d" % len(found))
+    return found[0]
+
+
+def live_build_versions(pr, sections):
+    """{section: mcu_build_versions} as Moonraker reports them right now.
+
+    Empty when klippy is not ready; the caller then treats the Boxes as not
+    current, which can only lead to a flash, never to skipping one."""
+    q = "&".join("mcu%%20%s" % s for s in sections)
+    status, out, _ = pr.run("curl -s --max-time 10 '%s/printer/objects/"
+                            "query?%s'" % (MOONRAKER, q))
+    try:
+        st = json.loads(out)["result"]["status"]
+        return {s: st["mcu %s" % s].get("mcu_build_versions")
+                for s in sections}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def product_base(product):
+    """The part qidiclient's std::stoi reads: everything before a '-'."""
+    return product.split("-", 1)[0]
+
+
+def parse_box_link(name):
+    """usb-Klipper_<product>_<chipserial>-if00 -> (product, chipserial)."""
+    if not name.startswith("usb-Klipper_") or not name.endswith("-if00"):
+        return None
+    body = name[len("usb-Klipper_"):-len("-if00")]
+    if "_" not in body:
+        return None
+    product, serial = body.rsplit("_", 1)
+    return product, serial
+
+
+# --------------------------------------------------------------- SSH
+
+class Printer:
+    def __init__(self, ip, user, password):
+        self.ip = ip
+        self.user = user
+        self.password = password
+        self.client = None
+
+    def connect(self):
+        import paramiko
+        c = paramiko.SSHClient()
+        kh = os.path.join(config_dir(), "known_hosts")
+        private_mkdir(config_dir())
+        if os.path.exists(kh):
+            c.load_host_keys(kh)
+
+        class FirstUse(paramiko.MissingHostKeyPolicy):
+            # Trust on first use only: a key that is already known and has
+            # changed is refused by paramiko before this is consulted.
+            def missing_host_key(self, client, hostname, key):
+                client.get_host_keys().add(hostname, key.get_name(), key)
+                client.save_host_keys(kh)
+                if os.name != "nt":
+                    os.chmod(kh, 0o600)
+                say("Printer host key stored on first connection (%s %s)"
+                    % (key.get_name(), key.get_fingerprint().hex()))
+
+        c.set_missing_host_key_policy(FirstUse())
+        try:
+            c.connect(self.ip, username=self.user, password=self.password,
+                      timeout=15, allow_agent=False, look_for_keys=False)
+        except paramiko.BadHostKeyException:
+            raise Stop("the printer's SSH host key has changed since the "
+                       "first connection; refusing.  If the printer was "
+                       "reinstalled, run with --forget and try again")
+        except paramiko.AuthenticationException:
+            raise Stop("the printer refused the user name or password")
+        except (paramiko.SSHException, OSError) as e:
+            raise Stop("cannot connect to %s over SSH: %s" % (self.ip, e))
+        self.client = c
+
+    def reconnect(self):
+        try:
+            if self.client is not None:
+                self.client.close()
+        except Exception:
+            pass
+        self.connect()
+
+    def run(self, cmd, stdin_text=None, timeout=120):
+        """Run a shell command; returns (exit status, stdout, stderr)."""
+        note("$ " + cmd)
+        # Every SSH failure becomes a Stop, so the callers' recovery paths
+        # (which catch Stop) always run instead of dying with a traceback.
+        try:
+            stdin, stdout, stderr = self.client.exec_command(cmd,
+                                                             timeout=timeout)
+            if stdin_text is not None:
+                stdin.write(stdin_text)
+                stdin.flush()
+            stdin.channel.shutdown_write()
+            out = stdout.read().decode("utf-8", "replace")
+            err = stderr.read().decode("utf-8", "replace")
+            status = stdout.channel.recv_exit_status()
+        except (Exception,) as e:
+            raise Stop("SSH command failed (%s): %s" % (cmd.split()[0], e))
+        if out.strip():
+            note(out.rstrip())
+        if err.strip():
+            note("stderr: " + err.rstrip())
+        return status, out, err
+
+    def sudo(self, cmd, timeout=120):
+        return self.run("sudo -S -p '' sh -c %s" % shlex.quote(cmd),
+                        stdin_text=self.password + "\n", timeout=timeout)
+
+    def put(self, local, remote):
+        try:
+            sftp = self.client.open_sftp()
+            try:
+                sftp.put(local, remote)
+            finally:
+                sftp.close()
+        except Exception as e:
+            raise Stop("could not upload %s: %s" % (remote, e))
+
+    def get(self, remote, local):
+        try:
+            sftp = self.client.open_sftp()
+            try:
+                sftp.get(remote, local)
+            finally:
+                sftp.close()
+        except Exception as e:
+            raise Stop("could not download %s: %s" % (remote, e))
+
+    def write(self, remote, text):
+        try:
+            sftp = self.client.open_sftp()
+            try:
+                with sftp.open(remote, "w") as f:
+                    f.write(text)
+            finally:
+                sftp.close()
+        except Exception as e:
+            raise Stop("could not write %s: %s" % (remote, e))
+
+
+# ----------------------------------------------------------- the steps
+
+def safety_gate(pr):
+    """None when the printer is idle, else the reason it is not."""
+    q = ("curl -s --max-time 10 '%s/printer/objects/query?print_stats"
+         "&idle_timeout&virtual_sdcard'" % MOONRAKER)
+    status, out, _ = pr.run(q)
+    if status != 0 or not out.strip():
+        return "Moonraker did not answer, so the print state is unknown"
+    try:
+        st = json.loads(out)["result"]["status"]
+        state = st["print_stats"]["state"]
+        idle = st["idle_timeout"]["state"]
+        active = st["virtual_sdcard"]["is_active"]
+    except (ValueError, KeyError, TypeError):
+        return "Moonraker's answer could not be read, so the print state " \
+               "is unknown"
+    if state == "printing":
+        return "a print is running"
+    if state == "paused":
+        return "a print is paused"
+    if idle == "Printing":
+        return "the printer is busy running a job (idle_timeout: Printing)"
+    if active:
+        return "a print file is active on the printer"
+    return None
+
+
+def read_box_cfg(pr):
+    status, text, _ = pr.run("cat %s" % shlex.quote(BOX_CFG))
+    if status != 0:
+        raise Stop("cannot read %s on the printer" % BOX_CFG)
+    return text
+
+
+def cfg_serials(text):
+    """{section: (line index, link name, chip serial)} for the Box mcus."""
+    lines = text.split("\n")
+    out = {}
+    section = None
+    for i, line in enumerate(lines):
+        m = re.match(r"^\[mcu (mcu_box\d+)\]\s*$", line)
+        if m:
+            section = m.group(1)
+            continue
+        if line.startswith("["):
+            section = None
+            continue
+        m = re.match(r"^serial:\s*%s/(\S+)\s*$" % re.escape(BYID), line)
+        if section and m:
+            parsed = parse_box_link(m.group(1))
+            if parsed is None:
+                raise Stop("box.cfg [mcu %s] serial line is not a Klipper "
+                           "Box link: %s" % (section, line))
+            out[section] = (i, m.group(1), parsed[1])
+    return out
+
+
+def list_links(pr):
+    status, out, _ = pr.run("ls -1 %s" % BYID)
+    if status != 0:
+        raise Stop("cannot list %s on the printer" % BYID)
+    return [n for n in out.split() if n]
+
+
+def box_links(names):
+    """{chip serial: (link name, product)} of the Klipper Box links only."""
+    out = {}
+    for n in names:
+        if not n.startswith(BOX_LINK_PREFIX):
+            continue    # the mainboard and anything else are never touched
+        parsed = parse_box_link(n)
+        if parsed:
+            out[parsed[1]] = (n, parsed[0])
+    return out
+
+
+def boot_links(names):
+    """A Box sitting in its bootloader: box_flash.py's BOOT_PATTERNS."""
+    return [n for n in names
+            if any(fnmatch.fnmatchcase(n, p) for p in BOOT_PATTERNS)]
+
+
+def resolve_remote_paths(pr):
+    global BOX_CFG, REMOTE_DIR
+    status, out, _ = pr.run('printf %s "$HOME"')
+    home = out.strip()
+    if status != 0 or not home.startswith("/"):
+        raise Stop("cannot determine the printer user's home directory")
+    BOX_CFG = "%s/%s" % (home, BOX_CFG_REL)
+    REMOTE_DIR = "%s/qidi-box-update" % home
+
+
+def install_box_cfg(pr, source):
+    """Replace box.cfg with the printer-side file 'source'.
+
+    box.cfg belongs to root, so this runs under sudo.  The new content goes
+    to box.cfg.new in the same directory, takes box.cfg's owner and mode,
+    and is renamed over it, so box.cfg is never seen half written."""
+    cfg = shlex.quote(BOX_CFG)
+    new = shlex.quote(BOX_CFG + ".new")
+    status, _, err = pr.sudo(
+        "cat %s > %s && chown --reference=%s %s && chmod --reference=%s %s "
+        "&& mv -f %s %s" % (shlex.quote(source), new, cfg, new, cfg, new,
+                            new, cfg))
+    if status != 0:
+        raise Stop("could not replace box.cfg: %s" % err.strip())
+
+
+def repoint_cfg(pr, text, partial=False):
+    """Point each Box serial line at the by-id link with its chip serial.
+
+    Returns (changed, missing).  With partial, a section whose chip is not
+    on USB as a Klipper Box keeps its line and is listed in missing - the
+    mixed case after a failed flash, where the Box that did flash must still
+    be re-pointed; without it that is a Stop.  Line endings are kept."""
+    if "\ufffd" in text:
+        raise Stop("box.cfg contains bytes that are not UTF-8; not "
+                   "rewriting it")
+    cfg = cfg_serials(text)
+    boxes = box_links(list_links(pr))
+    known = {s for (_, _, s) in cfg.values()}
+    for serial, (name, _) in boxes.items():
+        if serial not in known:
+            raise Stop("Box link %s belongs to no [mcu mcu_boxN] section of "
+                       "box.cfg" % name)
+    lines = text.split("\n")
+    changed, missing = [], []
+    for section, (i, old, serial) in sorted(cfg.items()):
+        if serial not in boxes:
+            if not partial:
+                raise Stop("box.cfg [mcu %s] names chip %s, and no Box with "
+                           "that chip is on USB" % (section, serial))
+            missing.append(section)
+            continue
+        new = boxes[serial][0]
+        if new != old:
+            eol = "\r" if lines[i].endswith("\r") else ""
+            lines[i] = "serial: %s/%s%s" % (BYID, new, eol)
+            changed.append("%s: %s" % (section, new))
+    if changed:
+        tmp = REMOTE_DIR + "/box.cfg.new"
+        pr.write(tmp, "\n".join(lines))
+        install_box_cfg(pr, tmp)
+    return changed, missing
+
+
+def start_services(pr):
+    """Start each service in order; one failing does not stop the others.
+    Returns True when all of them started."""
+    ok = True
+    for svc in SERVICES_START:
+        try:
+            status, _, err = pr.sudo("systemctl start %s" % svc)
+        except Stop as e:
+            status, err = 1, str(e)
+        if status != 0:
+            ok = False
+            say("  could not start %s: %s" % (svc, err.strip()))
+        else:
+            say("  started %s" % svc)
+        time.sleep(2)
+    return ok
+
+
+def wait_ready(pr, limit=180):
+    end = time.time() + limit
+    last = None
+    while time.time() < end:
+        status, out, _ = pr.run("curl -s --max-time 5 %s/printer/info"
+                                % MOONRAKER)
+        try:
+            last = json.loads(out)["result"]["state"]
+            if last == "ready":
+                return True, last
+        except (ValueError, KeyError, TypeError):
+            pass
+        time.sleep(5)
+    return False, last
+
+
+def flash_one(pr, section, port_arg, port, image_remote, flasher_remote,
+              local_dir):
+    """Flash one Box detached from the SSH session and wait for it."""
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    log_remote = "%s/box_flash-%s-%s.log" % (REMOTE_DIR, section, stamp)
+    done = log_remote + ".exit"
+    cmd = ("cd %s && setsid nohup sh -c %s </dev/null >/dev/null 2>&1 & "
+           "echo started" % (REMOTE_DIR, shlex.quote(
+               "python3 -I %s %s %s --image %s --log %s; echo $? > %s"
+               % (flasher_remote, port_arg, port, image_remote, log_remote,
+                  done))))
+    status, _, err = pr.sudo(cmd)
+    if status != 0:
+        raise Stop("could not start box_flash.py for %s: %s"
+                   % (section, err.strip()))
+    say("  %s: flashing through %s %s (log %s)"
+        % (section, port_arg, port, log_remote))
+    end = time.time() + 600
+    exit_code = None
+    while time.time() < end:
+        time.sleep(5)
+        try:
+            st, out, _ = pr.run("cat %s 2>/dev/null" % done, timeout=30)
+        except Stop:
+            say("  connection lost while %s flashes; reconnecting" % section)
+            try:
+                pr.reconnect()
+            except Stop:
+                pass
+            continue
+        if st == 0 and out.strip():
+            try:
+                exit_code = int(out.strip())
+            except ValueError:
+                raise Stop("%s: unreadable exit status %r from box_flash.py"
+                           % (section, out.strip()))
+            break
+    local_log = os.path.join(local_dir, os.path.basename(log_remote))
+    try:
+        pr.sudo("chmod a+r %s" % log_remote)
+        pr.get(log_remote, local_log)
+        say("  %s: flasher log saved to %s" % (section, local_log))
+    except Exception as e:
+        say("  %s: could not fetch the flasher log: %s" % (section, e))
+        local_log = None
+    if exit_code is None:
+        raise Stop("box_flash.py for %s did not report an end within 10 "
+                   "minutes" % section)
+    result = None
+    if local_log:
+        with open(local_log, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if "RESULT post-flash check:" in line:
+                    result = line.split("RESULT post-flash check:", 1)[1]
+                    result = result.strip()
+    # Both must hold: box_flash.py returns the flash code, and its
+    # post-flash check is report-only, so exit 0 can come with MISMATCH.
+    if exit_code != 0 or result != "MATCH":
+        raise Stop("%s: box_flash.py exit status %d, post-flash check %r"
+                   % (section, exit_code, result))
+    say("  %s: flashed, post-flash check MATCH" % section)
+
+
+def flasher_running(pr):
+    """True when a box_flash.py started by this tool is still running, or
+    when that cannot be determined (an unknown answer must not lead to the
+    services being started under a running flash)."""
+    # "[b]ox_flash.py" matches box_flash.py but not this shell's own command
+    # line, which holds the pattern with its brackets.
+    pattern = "%s/[b]%s" % (REMOTE_DIR, FLASHER_ASSET[1:])
+    try:
+        status, out, _ = pr.run("pgrep -f '%s'; echo rc=$?" % pattern,
+                                timeout=30)
+    except Stop:
+        return True
+    rc = out.strip().rsplit("rc=", 1)[-1] if "rc=" in out else ""
+    if rc == "1":
+        return False        # pgrep: no process matched
+    return True             # matched, or pgrep failed: assume running
+
+
+def recover(pr, backup, flashing):
+    """Put the printer back into service after a failed or interrupted step.
+
+    Never raises Stop: every step is tried and reported.  The services are
+    NOT started while a box_flash.py may still be running, because
+    qidi-client re-flashes Boxes on its own and must not meet a Box
+    mid-flash."""
+    say("Putting the printer back into service")
+    try:
+        pr.reconnect()
+    except Stop as e:
+        say("  cannot reach the printer again (%s).  Its services may be "
+            "stopped.  On the printer, first check that 'pgrep -f "
+            "box_flash.py' prints nothing, then run:\n"
+            "  sudo systemctl start qidi-client moonraker klipper" % e)
+        if flashing:
+            say(recovery_text(IMAGE_ASSET))
+        return
+    if flashing and flasher_running(pr):
+        say("  box_flash.py is still running (or its state is unknown), so "
+            "the services are left stopped.  Do not power off the printer "
+            "or unplug a Box.  When 'pgrep -f box_flash.py' prints nothing, "
+            "run qidi-box-update again, or start them by hand:\n"
+            "  sudo systemctl start qidi-client moonraker klipper")
+        say(recovery_text(IMAGE_ASSET))
+        return
+    time.sleep(5)
+    try:
+        changed, missing = repoint_cfg(pr, read_box_cfg(pr), partial=True)
+        say("  box.cfg re-pointed to the Boxes now on USB: %s"
+            % (", ".join(changed) or "no change needed"))
+        for section in missing:
+            say("  %s is not on USB as a Klipper Box; its serial line was "
+                "left as it was" % section)
+    except Stop as e:
+        try:
+            install_box_cfg(pr, backup)
+            say("  box.cfg could not be re-pointed (%s); the backup was "
+                "restored" % e)
+        except Stop as e2:
+            say("  box.cfg could not be re-pointed (%s) nor restored (%s)"
+                % (e, e2))
+    if not start_services(pr):
+        say("  not every service started; on the printer run:\n"
+            "  sudo systemctl start qidi-client moonraker klipper")
+    if flashing:
+        say(recovery_text(IMAGE_ASSET))
+
+
+def recovery_text(image):
+    return ("Recovery for a Box that does not come back: on the printer, with "
+            "the services stopped, run\n"
+            "  sudo python3 -I %s/box_flash.py --boot-port "
+            "/dev/serial/by-id/<bootloader link> --image %s/%s\n"
+            "or use an SWD probe.  QIDI's own image for the Box is "
+            "%s/QD_MAX4_BOX_*.bin."
+            % (REMOTE_DIR, REMOTE_DIR, image, QIDI_UPDATE_DIR))
+
+
+# --------------------------------------------------------------- main
+
+def credentials(args, term):
+    cfg = load_config()
+    ip = args.ip or cfg.get("ip")
+    user = args.user or cfg.get("user")
+    password = os.environ.get(PASSWORD_ENV)
+    from_store = False
+    if not password and not args.ip and not args.user:
+        password = saved_password(cfg)
+        from_store = bool(password)
+    if not ip:
+        ip = term.ask("Printer IP address")
+    if not user:
+        user = term.ask("SSH user name", "qidi")
+    if not password:
+        password = term.secret("SSH password for %s@%s" % (user, ip))
+    if not ip or not user or not password:
+        raise Stop("IP address, user name and password are all needed")
+    return ip, user, password, from_store
+
+
+def run(args):
+    term = Terminal()
+    ip, user, password, from_store = credentials(args, term)
+
+    tag, files = download_release(args.tag)
+    image_path, image_sha, image_data = files[IMAGE_ASSET]
+    flasher_path, flasher_sha, _ = files[FLASHER_ASSET]
+    product = image_product_string(image_data)
+    build = image_build_versions(image_data)
+    say("Image USB product string: %s" % product)
+    say("Image build: %s" % build)
+
+    pr = Printer(ip, user, password)
+    say("Connecting to %s@%s" % (user, ip))
+    pr.connect()
+    resolve_remote_paths(pr)
+    # A password handed in through the environment is for unattended use and
+    # is not written anywhere; one typed at the prompt is saved, as asked.
+    if not from_store and not os.environ.get(PASSWORD_ENV):
+        where = save_config(ip, user, password)
+        say("Login saved.  Password stored in %s" % where)
+
+    reason = safety_gate(pr)
+    if reason:
+        if args.dry_run:
+            say("Safety gate: would refuse - %s" % reason)
+        else:
+            raise Stop("not touching the printer: %s.  Run again when it is "
+                       "idle" % reason)
+    else:
+        say("Safety gate: the printer is idle")
+
+    text = read_box_cfg(pr)
+    cfg = cfg_serials(text)
+    if set(cfg) != set(FLASH_ORDER):
+        raise Stop("box.cfg has Box sections %s; expected exactly %s"
+                   % (sorted(cfg), sorted(FLASH_ORDER)))
+    names = list_links(pr)
+    boxes = box_links(names)
+    boots = boot_links(names)
+    known = {s for (_, _, s) in cfg.values()}
+    for serial, (name, _) in boxes.items():
+        if serial not in known:
+            raise Stop("Box link %s belongs to no section of box.cfg" % name)
+    plan = {}
+    for section in FLASH_ORDER:
+        _, _, serial = cfg[section]
+        if serial in boxes:
+            link, live = boxes[serial]
+            plan[section] = ("--klipper-port", "%s/%s" % (BYID, link), live)
+            say("%s: chip %s, running %s" % (section, serial, live))
+        elif len(boots) == 1:
+            plan[section] = ("--boot-port", "%s/%s" % (BYID, boots[0]), None)
+            say("%s: chip %s has no Klipper link; one bootloader device is "
+                "present (%s) and will be used" % (section, serial, boots[0]))
+        else:
+            raise Stop("%s: chip %s is not on USB as a Klipper Box, and %d "
+                       "bootloader devices are present"
+                       % (section, serial, len(boots)))
+    if sum(1 for p in plan.values() if p[0] == "--boot-port") > 1:
+        raise Stop("more than one Box is missing and only one bootloader "
+                   "device is present")
+    if any(p[0] == "--boot-port" for p in plan.values()):
+        # box_flash.py's normal path refuses while a bootloader device is
+        # present, so the Box in its bootloader is flashed first.
+        order = sorted(FLASH_ORDER, key=lambda s: plan[s][0] != "--boot-port")
+    else:
+        order = list(FLASH_ORDER)
+
+    # qidiclient re-flashes a Box with QIDI's own image when the numbers it
+    # reads from the product string change.  Refuse before anything stops.
+    for section, (_, _, live) in plan.items():
+        if live is not None and product_base(live) != product_base(product):
+            raise Stop("%s runs %s and the image is %s: the part before '-' "
+                       "differs, and the printer's own client would then "
+                       "replace the firmware with QIDI's.  Refusing"
+                       % (section, live, product))
+
+    # A Box is current only when it reports this image's exact build (its
+    # build_versions, which carry the build note) and the same USB product
+    # string; anything else, including "klippy not ready", is not current.
+    live_builds = live_build_versions(pr, FLASH_ORDER)
+    current = [s for s, (_, _, live) in plan.items()
+               if live == product and live_builds.get(s) == build]
+    for section in FLASH_ORDER:
+        say("%s build: %s" % (section, live_builds.get(section)
+                              or "unknown (klippy not ready)"))
+    if len(current) == len(plan) and not args.force:
+        say("Both Boxes already run this build.  Nothing to do (--force "
+            "flashes anyway).")
+        return 0
+
+    if args.dry_run:
+        for section in order:
+            port_arg, port, _ = plan[section]
+            say("Would flash %s through %s %s" % (section, port_arg, port))
+        say("Dry run: nothing was stopped, uploaded or flashed.")
+        return 0
+
+    status, _, _ = pr.run("sudo -n true")
+    if status != 0:
+        status, _, _ = pr.sudo("true")
+    if status != 0:
+        raise Stop("sudo does not accept this password on the printer; "
+                   "nothing was changed")
+
+    local_dir = os.path.dirname(LOG.path)
+    pr.run("mkdir -p %s" % shlex.quote(REMOTE_DIR))
+    image_remote = "%s/%s" % (REMOTE_DIR, IMAGE_ASSET)
+    flasher_remote = "%s/%s" % (REMOTE_DIR, FLASHER_ASSET)
+    pr.put(image_path, image_remote)
+    pr.put(flasher_path, flasher_remote)
+    for remote, want in ((image_remote, image_sha),
+                         (flasher_remote, flasher_sha)):
+        status, out, _ = pr.run("sha256sum %s" % remote)
+        if status != 0 or out.split()[:1] != [want]:
+            raise Stop("%s arrived on the printer with a different sha256; "
+                       "nothing was changed" % remote)
+    say("Image and flasher uploaded; sha256 on the printer matches")
+
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup = "%s.before-%s-%s" % (BOX_CFG, tag, stamp)
+    status, _, _ = pr.run("cp %s %s" % (shlex.quote(BOX_CFG),
+                                        shlex.quote(backup)))
+    if status != 0:
+        raise Stop("could not back up box.cfg; nothing was changed")
+    say("box.cfg backed up to %s" % backup)
+
+    # The uploads and checks above take a while; a print started from the
+    # printer's screen in the meantime must not be killed by the stop.
+    reason = safety_gate(pr)
+    if reason:
+        raise Stop("not touching the printer: %s (seen just before stopping "
+                   "the services).  Nothing was changed" % reason)
+
+    # From here on the printer is out of service.  Every failure, an
+    # interrupt included, goes through recover(); 'phase' says whether a
+    # box_flash.py may be running, in which case nothing is restarted.
+    phase = "stopping the services"
+    try:
+        say("Stopping %s" % " ".join(SERVICES_STOP))
+        status, _, err = pr.sudo("systemctl stop %s"
+                                 % " ".join(SERVICES_STOP))
+        if status != 0:
+            raise Stop("could not stop the services (%s)" % err.strip())
+        phase = "flashing"
+        for section in order:
+            port_arg, port, _ = plan[section]
+            flash_one(pr, section, port_arg, port, image_remote,
+                      flasher_remote, local_dir)
+            time.sleep(3)
+        phase = "putting the printer back into service"
+        time.sleep(5)
+        changed, _ = repoint_cfg(pr, read_box_cfg(pr))
+        say("box.cfg: %s" % (", ".join(changed) or "serial lines unchanged"))
+        say("Starting %s" % " ".join(SERVICES_START))
+        if not start_services(pr):
+            raise Stop("not every service started")
+    except Stop as e:
+        say("FAILED while %s: %s" % (phase, e))
+        recover(pr, backup, flashing=(phase == "flashing"))
+        raise Stop("the update did not complete; see the log")
+    except KeyboardInterrupt:
+        if phase == "flashing":
+            say("INTERRUPTED during a flash.  box_flash.py keeps running on "
+                "the printer by design: do not power off the printer or "
+                "unplug a Box.")
+        recover(pr, backup, flashing=(phase == "flashing"))
+        raise
+    ok, state = wait_ready(pr)
+    if not ok:
+        raise Stop("klippy did not report ready within 3 minutes (last "
+                   "state %r); check the printer's screen" % state)
+    say("Klipper is ready.  Both Boxes run %s (%s)." % (product, tag))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog=APP, description=__doc__.split("\n")[0],
+        epilog="The password can also be given in the environment variable "
+               "%s." % PASSWORD_ENV)
+    ap.add_argument("--ip", help="printer IP address")
+    ap.add_argument("--user", help="SSH user name")
+    ap.add_argument("--tag", help="release tag (default: the newest)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="check everything, change nothing")
+    ap.add_argument("--force", action="store_true",
+                    help="flash even when both Boxes already run the image")
+    ap.add_argument("--forget", action="store_true",
+                    help="delete the saved IP, user, password and host key")
+    ap.add_argument("--log", help="transcript file (default: in the cache "
+                                  "directory)")
+    args = ap.parse_args()
+    try:
+        ensure_paramiko()       # may re-run this program inside its venv
+    except Stop as e:
+        print("STOP: %s" % e)
+        return 1
+    if args.forget:
+        forget()
+        return 0
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = args.log or os.path.join(cache_dir(), "logs",
+                                    "update-%s.log" % stamp)
+    LOG.open(os.path.abspath(path))
+    say("%s - transcript: %s" % (APP, LOG.path))
+    try:
+        return run(args)
+    except Stop as e:
+        say("STOP: %s" % e)
+        return 1
+    except KeyboardInterrupt:
+        say("STOP: interrupted")
+        return 130
+    except Exception as e:
+        say("STOP: unexpected error: %r.  If the services were stopped: on "
+            "the printer, first check that 'pgrep -f box_flash.py' prints "
+            "nothing, then run: sudo systemctl start qidi-client moonraker "
+            "klipper" % (e,))
+        return 1
+    finally:
+        say("Transcript: %s" % LOG.path)
+        LOG.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

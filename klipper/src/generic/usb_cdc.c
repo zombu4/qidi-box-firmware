@@ -279,13 +279,13 @@ DECL_TASK(usb_bulk_out_task);
 // (qidiclient 0x71ac10). It also compares the four numbers with the newest
 // QD_MAX4_BOX_*.bin in /home/qidi/update and puts a Box on its update list
 // when they differ (0x665ed8, std::stoi per field). The fixed build appends
-// "-F4" (design v4; v3 used "-F3"): the menu shows 02.03.01.21-F4, while stoi
+// "-F5" (v4 used "-F4", v3 "-F3"): the menu shows 02.03.01.21-F5, while stoi
 // stops at the '-', so the
 // numbers still equal the stock file's and the Box is not queued for a
 // stock re-flash. qidiclient writes box.cfg from the /dev/serial/by-id names,
 // which carry this string.
 #if CONFIG_QIDI_BOX_FIXES
-#define USB_STR_PRODUCT u"QIDI_BOX_V2_1.2.1-F4"
+#define USB_STR_PRODUCT u"QIDI_BOX_V2_1.2.1-F5"
 #else
 #define USB_STR_PRODUCT u"QIDI_BOX_V2_1.2.1"
 #endif

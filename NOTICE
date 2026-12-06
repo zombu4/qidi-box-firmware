@@ -26,9 +26,19 @@ described below:
     contributors. GNU GPL version 3. See klipper/COPYING.
 
 The QIDI Box modules under src/, the modifications to the upstream files under
-klipper/, the defect fixes, the build script, the documentation and the CI
+klipper/, the defect fixes, the build script, the updater and flasher under
+tools/, the installers install.sh and install.ps1, the documentation and the CI
 configuration, as expressions written for this repository:
     Copyright (C) 2026 zombu4. GNU GPL version 3.
+
+Provenance of the flasher
+-------------------------
+
+tools/box_flash.py is an independent implementation, in Python, of the protocol
+QIDI's printer client (qidiclient) uses to flash a Box over its bootloader. The
+protocol constants and the order of the steps were read from that binary, and
+the comments cite the addresses they come from. No QIDI code is copied; the
+client is a compiled program and nothing of it is included here.
 
 Provenance of the Box modules
 -----------------------------
