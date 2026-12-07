@@ -95,15 +95,19 @@ jobs:
           # published beside the image, so qidi-box-update can check every
           # file it downloads against this release's SHA256SUMS.
           cp tools/update_boxes.py tools/box_flash.py release/
-          # The printer-host fix and QIDI's original it replaces.  The updater
-          # recognises the printer's file by sha256, so a checkout that changed
+          # The printer-host fix files and QIDI's originals they replace.  The
+          # updater recognises the printer's files by sha256, so a checkout that changed
           # a byte (line endings included) must not be published.
           echo "efa0056e98d80c8697d8779899a41f6a24c31816b54ec657177f3f8fb52f3e31  host/stepper_enable.py" | sha256sum -c -
           echo "94bdb64bd4a091452a10fc273993b6dc481dfc2c2e0807bdec742439f64040de  host/stepper_enable.qidi.py" | sha256sum -c -
-          cp host/stepper_enable.py host/stepper_enable.qidi.py release/
+          echo "294bc3bce94f72211c95ac86ef802156a401f2b2ddec2b009dd91c78f53c1f9f  host/gcode.py" | sha256sum -c -
+          echo "9decc3deab05e1821abc0319ea77d033b2e22ee9445aaafc5659aaaec29fb224  host/gcode.qidi.py" | sha256sum -c -
+          cp host/stepper_enable.py host/stepper_enable.qidi.py \
+            host/gcode.py host/gcode.qidi.py release/
           cd release
           sha256sum box-fixed.bin update_boxes.py box_flash.py \
-            stepper_enable.py stepper_enable.qidi.py | tee SHA256SUMS
+            stepper_enable.py stepper_enable.qidi.py \
+            gcode.py gcode.qidi.py | tee SHA256SUMS
 
       - name: Publish release
         env:
@@ -122,10 +126,13 @@ jobs:
           From Windows PowerShell:
           \`irm https://raw.githubusercontent.com/zombu4/qidi-box-firmware/main/install.ps1 | iex\`
 
-          \`stepper_enable.py\` is the printer-host fix (Klipper's motor-enable timing);
-          the updater offers it and can restore QIDI's \`stepper_enable.qidi.py\`.
+          \`stepper_enable.py\` (Klipper's motor-enable timing) and \`gcode.py\` (no
+          traceback when nothing reads Klipper's g-code terminal) are the printer-host
+          fix; the updater offers them and can restore QIDI's \`stepper_enable.qidi.py\`
+          and \`gcode.qidi.py\`.
 
           Flashing firmware to a device is done at your own risk; see NOTICE." \
             release/box-fixed.bin release/update_boxes.py release/box_flash.py \
             release/stepper_enable.py release/stepper_enable.qidi.py \
+            release/gcode.py release/gcode.qidi.py \
             release/SHA256SUMS

@@ -12,12 +12,15 @@ do anything while a print is running, stops the printer's services, flashes
 the chosen Boxes with box_flash.py, points box.cfg at their new USB names,
 and starts the services again.
 
-It also offers the printer host fix: QIDI's klippy/extras/stepper_enable.py
-schedules a motor's enable 300 ms before its move even when that moment has
-already passed, so the mainboard reports "Timer too close" and the Boxes count
-late timers.  The release carries the fixed file and QIDI's original; the
-fixed file is installed only over QIDI's original or an older version of the
-fix, recognised by sha256, and --revert-host-fix puts QIDI's back.
+It also offers the printer host fix, two Klipper files of the printer's host
+computer.  QIDI's klippy/extras/stepper_enable.py schedules a motor's enable
+300 ms before its move even when that moment has already passed, so the
+mainboard reports "Timer too close" and the Boxes count late timers.
+klippy/gcode.py writes every g-code reply into a pseudo-terminal nothing
+reads, and logs a BlockingIOError traceback once it is full.  The release
+carries each fixed file and QIDI's original; a fixed file is installed only
+over QIDI's original or an older version of its fix, recognised by sha256,
+and --revert-host-fix puts QIDI's back.
 
 The Boxes are USB devices of the printer's own host board, not of this
 computer, so the flashing itself runs on the printer; this program drives it
@@ -30,8 +33,8 @@ Usage:
     qidi-box-update --all           update every Box without asking
     qidi-box-update --box 2         update box 2 only (repeatable)
     qidi-box-update --host-fix      install the printer host fix without asking
-    qidi-box-update --no-host-fix   leave the printer host file alone
-    qidi-box-update --revert-host-fix  put QIDI's stepper_enable.py back
+    qidi-box-update --no-host-fix   leave the printer host files alone
+    qidi-box-update --revert-host-fix  put QIDI's host files back
     qidi-box-update --forget        delete the saved IP, user and password
 """
 
@@ -58,23 +61,33 @@ APP = "qidi-box-update"
 IMAGE_ASSET = "box-fixed.bin"
 FLASHER_ASSET = "box_flash.py"
 SUMS_ASSET = "SHA256SUMS"
-# The printer host fix: the fixed klippy/extras/stepper_enable.py and QIDI's
-# original, both published byte for byte (CRLF) with the release.
-HOST_FIX_ASSET = "stepper_enable.py"
-HOST_QIDI_ASSET = "stepper_enable.qidi.py"
-HOST_ASSETS = (HOST_FIX_ASSET, HOST_QIDI_ASSET)
-HOST_FILE_REL = "klipper/klippy/extras/stepper_enable.py"
-HOST_PYTHON_REL = "klippy-env/bin/python"
-# QIDI's stepper_enable.py as shipped on the Max 4 (the only file the fix is
-# written over, besides an older version of the fix).
-QIDI_STEPPER_ENABLE_SHA = \
-    "94bdb64bd4a091452a10fc273993b6dc481dfc2c2e0807bdec742439f64040de"
-# Every published version of the fix, so an older one is recognised and can
-# be upgraded or reverted.
-KNOWN_FIX_SHAS = (
-    "efa0056e98d80c8697d8779899a41f6a24c31816b54ec657177f3f8fb52f3e31",
+# The printer host fix: fixed Klipper files of the printer's host computer
+# and QIDI's originals, all published byte for byte (CRLF) with the release.
+# Per file: its path under the printer user's home, the fix asset, QIDI's
+# original asset, the sha256 of QIDI's original as shipped on the Max 4 (the
+# only file a fix is written over, besides an older version of that fix) and
+# the sha256 of every earlier published version of the fix, so an older one
+# is recognised and can be upgraded or reverted.  When a fix changes, its
+# outgoing sha256 is added to "known".  Files are replaced in this order and
+# put back in the reverse order.
+HOST_FIXES = (
+    {"name": "stepper_enable.py",
+     "rel": "klipper/klippy/extras/stepper_enable.py",
+     "fix": "stepper_enable.py", "qidi": "stepper_enable.qidi.py",
+     "qidi_sha":
+         "94bdb64bd4a091452a10fc273993b6dc481dfc2c2e0807bdec742439f64040de",
+     "known": (
+         "efa0056e98d80c8697d8779899a41f6a24c31816b54ec657177f3f8fb52f3e31",
+     )},
+    {"name": "gcode.py",
+     "rel": "klipper/klippy/gcode.py",
+     "fix": "gcode.py", "qidi": "gcode.qidi.py",
+     "qidi_sha":
+         "9decc3deab05e1821abc0319ea77d033b2e22ee9445aaafc5659aaaec29fb224",
+     "known": ()},
 )
-HOST_FILE = None
+HOST_PYTHON_REL = "klippy-env/bin/python"
+HOST_HOME = None
 HOST_PYTHON = None
 
 SERVICES_STOP = ("qidi-client", "moonraker", "klipper")
@@ -428,13 +441,17 @@ def download_release(tag_wanted):
     dest = os.path.join(cache_dir(), "releases", tag)
     private_mkdir(dest)
     files = {}
-    # The host fix is optional (releases up to v1.1.2 do not carry it), but
-    # its two files come together or not at all.
-    host = [n for n in HOST_ASSETS if n in assets]
-    if host and len(host) != len(HOST_ASSETS):
-        raise Stop("release %s carries %s without %s; refusing"
-                   % (tag, host[0], [n for n in HOST_ASSETS
-                                     if n not in host][0]))
+    # Each host file is optional (releases up to v1.1.2 carry none, v1.2.0
+    # only stepper_enable.py), but its fix and QIDI's original come together
+    # or not at all.
+    host = []
+    for hf in HOST_FIXES:
+        pair = (hf["fix"], hf["qidi"])
+        have = [n for n in pair if n in assets]
+        if have and len(have) != len(pair):
+            raise Stop("release %s carries %s without %s; refusing"
+                       % (tag, have[0], [n for n in pair if n not in have][0]))
+        host += have
     for name in (IMAGE_ASSET, FLASHER_ASSET) + tuple(host):
         if name not in sums:
             raise Stop("%s of release %s does not list %s"
@@ -452,11 +469,11 @@ def download_release(tag_wanted):
             % (name, len(data), digest, SUMS_ASSET))
     # QIDI's original is the restore source: it must be exactly QIDI's file,
     # whatever SHA256SUMS says.
-    if HOST_QIDI_ASSET in files \
-            and files[HOST_QIDI_ASSET][1] != QIDI_STEPPER_ENABLE_SHA:
-        raise Stop("%s of release %s is not QIDI's stepper_enable.py (sha256 "
-                   "%s); refusing" % (HOST_QIDI_ASSET, tag,
-                                      files[HOST_QIDI_ASSET][1]))
+    for hf in HOST_FIXES:
+        if hf["qidi"] in files and files[hf["qidi"]][1] != hf["qidi_sha"]:
+            raise Stop("%s of release %s is not QIDI's %s (sha256 %s); "
+                       "refusing" % (hf["qidi"], tag, hf["name"],
+                                     files[hf["qidi"]][1]))
     return tag, files
 
 
@@ -766,14 +783,14 @@ def boot_links(names):
 
 
 def resolve_remote_paths(pr):
-    global BOX_CFG, REMOTE_DIR, HOST_FILE, HOST_PYTHON
+    global BOX_CFG, REMOTE_DIR, HOST_HOME, HOST_PYTHON
     status, out, _ = pr.run('printf %s "$HOME"')
     home = out.strip()
     if status != 0 or not home.startswith("/"):
         raise Stop("cannot determine the printer user's home directory")
     BOX_CFG = "%s/%s" % (home, BOX_CFG_REL)
     REMOTE_DIR = "%s/qidi-box-update" % home
-    HOST_FILE = "%s/%s" % (home, HOST_FILE_REL)
+    HOST_HOME = home
     HOST_PYTHON = "%s/%s" % (home, HOST_PYTHON_REL)
 
 
@@ -1017,23 +1034,38 @@ def klippy_state(pr):
         return None
 
 
-def host_state(pr, files):
-    """(state, live sha) of the printer's stepper_enable.py.
+def host_path(hf):
+    """Where the host file hf lives on the printer."""
+    return "%s/%s" % (HOST_HOME, hf["rel"])
+
+
+def host_state(pr, files, hf):
+    """(state, live sha) of the printer's copy of the host file hf.
 
     fix: this release's fix; qidi: QIDI's original; older: an earlier
     published fix; other: a file this updater does not know; missing."""
-    status, out, _ = pr.run("sha256sum %s" % shlex.quote(HOST_FILE))
+    status, out, _ = pr.run("sha256sum %s" % shlex.quote(host_path(hf)))
     words = out.split()
     if status != 0 or not words or not re.match(r"^[0-9a-f]{64}$", words[0]):
         return "missing", None
     live = words[0]
-    if HOST_FIX_ASSET in files and live == files[HOST_FIX_ASSET][1]:
+    if hf["fix"] in files and live == files[hf["fix"]][1]:
         return "fix", live
-    if live == QIDI_STEPPER_ENABLE_SHA:
+    if live == hf["qidi_sha"]:
         return "qidi", live
-    if live in KNOWN_FIX_SHAS:
+    if live in hf["known"]:
         return "older", live
     return "other", live
+
+
+def host_states(pr, files):
+    """[(entry, carried by the release, state, live sha)] for every host
+    file, in HOST_FIXES order."""
+    out = []
+    for hf in HOST_FIXES:
+        state, live = host_state(pr, files, hf)
+        out.append((hf, hf["fix"] in files, state, live))
+    return out
 
 
 def host_label(state, live):
@@ -1047,7 +1079,8 @@ def host_label(state, live):
 
 
 def choose_host(args, term, offered, dry_run):
-    """Whether to install the host fix: from the flags, or asked."""
+    """Whether to install the host fix for the files named in offered: from
+    the flags, or asked once for all of them."""
     if args.no_host_fix:
         return False
     if not offered:
@@ -1060,8 +1093,8 @@ def choose_host(args, term, offered, dry_run):
         say("No terminal to ask on: the host fix is %s; --host-fix installs "
             "it." % ("left out of the dry run" if dry_run else "not installed"))
         return False
-    a = term.ask("Install the printer host fix (stepper_enable.py)? (y/n)",
-                 "y").lower()
+    a = term.ask("Install the printer host fix (%s)? (y/n)"
+                 % ", ".join(offered), "y").lower()
     return a in ("y", "yes")
 
 
@@ -1074,35 +1107,39 @@ def check_sudo(pr):
                    "nothing was changed")
 
 
-def host_restore(pr, backup, replaced, live_sha):
-    """Put back the stepper_enable.py the printer had and restart the
-    services.  Never raises Stop; returns (restored, ready): whether the old
-    file is in place, and whether Klipper reported ready afterwards."""
+def host_restore(pr, recs):
+    """Put back every host file this step replaced, the last one first, and
+    restart the services.  Never raises Stop; returns (failed, ready): the
+    names of the files whose old version is not in place, and whether
+    Klipper reported ready afterwards."""
     say("Putting the printer back as it was")
+    todo = [r for r in reversed(recs) if r["replaced"]]
     try:
         pr.reconnect()
     except Stop as e:
         say("  cannot reach the printer again (%s).  On the printer run:\n"
-            "  cp %s %s && sudo systemctl restart klipper moonraker "
-            "qidi-client" % (e, backup, HOST_FILE))
-        return not replaced, False
-    restored = True
-    if replaced:
-        new = HOST_FILE + ".new"
+            "  %ssudo systemctl restart klipper moonraker qidi-client"
+            % (e, "".join("cp %s %s && " % (r["backup"], r["path"])
+                          for r in todo)))
+        return [r["hf"]["name"] for r in todo], False
+    failed = []
+    for r in todo:
+        new = r["path"] + ".new"
         try:
             status, out, err = pr.run(
                 "{ cp %s %s && chmod --reference=%s %s && mv -f %s %s; } || "
                 "{ rm -f %s; false; }; sha256sum %s" % tuple(
-                    shlex.quote(x) for x in (backup, new, backup, new, new,
-                                             HOST_FILE, new, HOST_FILE)))
-            if status != 0 or out.split()[:1] != [live_sha]:
+                    shlex.quote(x) for x in (r["backup"], new, r["backup"],
+                                             new, new, r["path"], new,
+                                             r["path"])))
+            if status != 0 or out.split()[:1] != [r["live"]]:
                 raise Stop(err.strip() or "the restored file has a different "
                            "sha256")
-            say("  stepper_enable.py restored from %s" % backup)
+            say("  %s restored from %s" % (r["hf"]["name"], r["backup"]))
         except Stop as e:
-            restored = False
-            say("  could not restore stepper_enable.py (%s).  On the printer "
-                "run: cp %s %s" % (e, backup, HOST_FILE))
+            failed.append(r["hf"]["name"])
+            say("  could not restore %s (%s).  On the printer run: cp %s %s"
+                % (r["hf"]["name"], e, r["backup"], r["path"]))
     try:
         pr.sudo("systemctl stop %s" % " ".join(SERVICES_STOP))
     except Stop:
@@ -1110,27 +1147,30 @@ def host_restore(pr, backup, replaced, live_sha):
     if not start_services(pr):
         say("  not every service started; on the printer run:\n"
             "  sudo systemctl start qidi-client moonraker klipper")
-        return restored, False
+        return failed, False
     ready, state = wait_ready(pr)
     say("  Klipper %s" % ("is ready" if ready else
                           "did not report ready (last state %r)" % state))
-    return restored, ready
+    return failed, ready
 
 
-def host_step(pr, action, src_path, src_sha, live_sha, tag):
-    """Replace the printer's stepper_enable.py with src_path ('install': the
-    fix; 'revert': QIDI's original) and restart the services.
+def host_step(pr, action, items, tag):
+    """Replace host files on the printer and restart the services once.
+    items: [(entry, source path, source sha, live sha)] in HOST_FIXES order;
+    action 'install' (the fixes) or 'revert' (QIDI's originals).
 
     Refused unless the printer is idle, Klipper is ready and no box_flash.py
-    runs, so a failure afterwards can only be this step's own; then the old
-    file is put back.  The upload is checked by sha256 and compiled with the
-    printer's own Klipper Python before anything changes."""
+    runs, so a failure afterwards can only be this step's own; then every
+    file already replaced is put back.  Each upload is checked by sha256,
+    compiled and executed as a module with the printer's own Klipper Python
+    (the host files import only the standard library) before anything
+    changes."""
     reason = safety_gate(pr)
     if reason:
         raise Stop("not touching the printer: %s" % reason)
     state = klippy_state(pr)
     if state != "ready":
-        raise Stop("Klipper is not ready (state %r); the host file is only "
+        raise Stop("Klipper is not ready (state %r); the host files are only "
                    "changed on a ready printer, so that a failure afterwards "
                    "is known to be the change's own" % state)
     if flasher_running(pr):
@@ -1138,107 +1178,153 @@ def host_step(pr, action, src_path, src_sha, live_sha, tag):
                    "unknown; not restarting anything")
     check_sudo(pr)
     pr.run("mkdir -p %s" % shlex.quote(REMOTE_DIR))
-    up = "%s/%s" % (REMOTE_DIR, os.path.basename(src_path))
-    pr.put(src_path, up)
-    status, out, _ = pr.run("sha256sum %s" % shlex.quote(up))
-    if status != 0 or out.split()[:1] != [src_sha]:
-        raise Stop("%s arrived on the printer with a different sha256; "
-                   "nothing was changed" % up)
-    check = "import sys; p = sys.argv[1]; compile(open(p, 'rb').read(), p, " \
-            "'exec')"
-    status, _, err = pr.run("test -x %s && %s -c %s %s" % (
-        shlex.quote(HOST_PYTHON), shlex.quote(HOST_PYTHON),
-        shlex.quote(check), shlex.quote(up)))
-    if status != 0:
-        raise Stop("%s does not compile with the printer's Klipper Python "
-                   "%s (%s); nothing was changed"
-                   % (up, HOST_PYTHON, err.strip()[-300:] or "not found"))
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup = "%s/stepper_enable.py.before-%s-%s" % (REMOTE_DIR, tag, stamp)
-    status, out, _ = pr.run("cp -p %s %s && sha256sum %s" % (
-        shlex.quote(HOST_FILE), shlex.quote(backup), shlex.quote(backup)))
-    if status != 0 or out.split()[:1] != [live_sha]:
-        raise Stop("could not back up stepper_enable.py; nothing was changed")
-    say("stepper_enable.py backed up to %s" % backup)
-    reason = safety_gate(pr)
-    if reason:
-        raise Stop("not touching the printer: %s (seen just before stopping "
-                   "the services).  Nothing was changed" % reason)
-
-    new = HOST_FILE + ".new"
-    replaced = False
-    phase = "stopping the services"
+    check = ("import sys; p = sys.argv[1]; "
+             "c = compile(open(p, 'rb').read(), p, 'exec'); "
+             "exec(c, {'__name__': 'host_fix_check', '__file__': p})")
+    recs = []
+    uploads = []
     try:
-        say("Stopping %s" % " ".join(SERVICES_STOP))
-        status, _, err = pr.sudo("systemctl stop %s"
-                                 % " ".join(SERVICES_STOP))
-        if status != 0:
-            raise Stop("could not stop the services (%s)" % err.strip())
-        phase = "replacing stepper_enable.py"
-        # Counted as replaced before the command: if the connection drops
-        # mid-way, putting the backup back over an unchanged file is harmless.
-        replaced = True
-        status, _, err = pr.run(
-            "{ cp %s %s && chmod --reference=%s %s && mv -f %s %s; } || "
-            "{ rm -f %s; false; }" % tuple(
-                shlex.quote(x) for x in (up, new, HOST_FILE, new, new,
-                                         HOST_FILE, new)))
-        if status != 0:
-            raise Stop("could not replace stepper_enable.py (%s)"
-                       % err.strip())
-        status, out, _ = pr.run("sha256sum %s" % shlex.quote(HOST_FILE))
-        if status != 0 or out.split()[:1] != [src_sha]:
-            raise Stop("stepper_enable.py has a different sha256 after the "
-                       "replacement")
-        say("stepper_enable.py replaced (%s)" % ("the fix" if action ==
-                                                 "install" else
-                                                 "QIDI's original"))
-        phase = "starting the services"
-        say("Starting %s" % " ".join(SERVICES_START))
-        if not start_services(pr):
-            raise Stop("not every service started")
-        ready, state = wait_ready(pr)
-        if not ready:
-            raise Stop("Klipper did not report ready within 3 minutes after "
-                       "the change (last state %r)" % state)
-    except (Stop, KeyboardInterrupt) as e:
-        say("FAILED while %s: %s" % (phase, e if isinstance(e, Stop)
-                                     else "interrupted"))
-        restored, ready = host_restore(pr, backup, replaced, live_sha)
-        if isinstance(e, KeyboardInterrupt):
-            raise
-        if not restored:
-            raise Stop("the old stepper_enable.py could not be put back; run "
-                       "the command shown above on the printer")
-        raise Stop("the host file was not changed; %s" % (
-            "the printer is ready on the file it had before" if ready else
-            "the old file is back, but Klipper did not report ready: check "
-            "the printer's screen"))
+        for hf, src_path, src_sha, live_sha in items:
+            up = "%s/%s" % (REMOTE_DIR, os.path.basename(src_path))
+            uploads.append(up)
+            pr.put(src_path, up)
+            status, out, _ = pr.run("sha256sum %s" % shlex.quote(up))
+            if status != 0 or out.split()[:1] != [src_sha]:
+                raise Stop("%s arrived on the printer with a different "
+                           "sha256; nothing was changed" % up)
+            status, _, err = pr.run("test -x %s && %s -c %s %s" % (
+                shlex.quote(HOST_PYTHON), shlex.quote(HOST_PYTHON),
+                shlex.quote(check), shlex.quote(up)))
+            if status != 0:
+                raise Stop("%s does not load with the printer's Klipper "
+                           "Python %s (%s); nothing was changed"
+                           % (up, HOST_PYTHON,
+                              err.strip()[-300:] or "not found"))
+            path = host_path(hf)
+            backup = "%s/%s.before-%s-%s" % (REMOTE_DIR, hf["name"], tag,
+                                             stamp)
+            status, out, _ = pr.run("cp -p %s %s && sha256sum %s" % (
+                shlex.quote(path), shlex.quote(backup), shlex.quote(backup)))
+            if status != 0 or out.split()[:1] != [live_sha]:
+                raise Stop("could not back up %s; nothing was changed"
+                           % hf["name"])
+            say("%s backed up to %s" % (hf["name"], backup))
+            recs.append({"hf": hf, "path": path, "up": up, "sha": src_sha,
+                         "backup": backup, "live": live_sha,
+                         "replaced": False})
+        reason = safety_gate(pr)
+        if reason:
+            raise Stop("not touching the printer: %s (seen just before "
+                       "stopping the services).  Nothing was changed" % reason)
+
+        phase = "stopping the services"
+        try:
+            say("Stopping %s" % " ".join(SERVICES_STOP))
+            status, _, err = pr.sudo("systemctl stop %s"
+                                     % " ".join(SERVICES_STOP))
+            if status != 0:
+                raise Stop("could not stop the services (%s)" % err.strip())
+            for r in recs:
+                name = r["hf"]["name"]
+                new = r["path"] + ".new"
+                phase = "replacing %s" % name
+                # Counted as replaced before the command: if the connection
+                # drops mid-way, putting the backup back over an unchanged
+                # file is harmless.
+                r["replaced"] = True
+                status, _, err = pr.run(
+                    "{ cp %s %s && chmod --reference=%s %s && mv -f %s %s; } "
+                    "|| { rm -f %s; false; }" % tuple(
+                        shlex.quote(x) for x in (r["up"], new, r["path"], new,
+                                                 new, r["path"], new)))
+                if status != 0:
+                    raise Stop("could not replace %s (%s)"
+                               % (name, err.strip()))
+                status, out, _ = pr.run("sha256sum %s"
+                                        % shlex.quote(r["path"]))
+                if status != 0 or out.split()[:1] != [r["sha"]]:
+                    raise Stop("%s has a different sha256 after the "
+                               "replacement" % name)
+                say("%s replaced (%s)" % (name, "the fix" if action ==
+                                          "install" else "QIDI's original"))
+            phase = "starting the services"
+            say("Starting %s" % " ".join(SERVICES_START))
+            if not start_services(pr):
+                raise Stop("not every service started")
+            ready, state = wait_ready(pr)
+            if not ready:
+                raise Stop("Klipper did not report ready within 3 minutes "
+                           "after the change (last state %r)" % state)
+        except (Stop, KeyboardInterrupt) as e:
+            say("FAILED while %s: %s" % (phase, e if isinstance(e, Stop)
+                                         else "interrupted"))
+            failed, ready = host_restore(pr, recs)
+            if isinstance(e, KeyboardInterrupt):
+                raise
+            if failed:
+                raise Stop("the old %s could not be put back; run the "
+                           "command shown above on the printer"
+                           % " and ".join(failed))
+            raise Stop("the host %s not changed; %s" % (
+                "files were" if len(recs) > 1 else "file was",
+                "the printer is ready on the files it had before" if ready
+                else "the old files are back, but Klipper did not report "
+                "ready: check the printer's screen"))
+    finally:
+        if uploads:
+            try:
+                pr.run("rm -f %s" % " ".join(shlex.quote(u) for u in uploads))
+            except BaseException:
+                # Never replaces the step's own result or error: a failed
+                # or interrupted cleanup only leaves the uploads behind.
+                pass
 
 
 def revert_host(pr, args, tag, files, reason):
-    """--revert-host-fix: put QIDI's stepper_enable.py back."""
-    if HOST_QIDI_ASSET not in files:
-        raise Stop("release %s does not carry QIDI's stepper_enable.py; give "
-                   "a release that has the host fix with --tag" % tag)
-    state, live = host_state(pr, files)
-    say("Printer host fix (stepper_enable.py): %s" % host_label(state, live))
-    if state == "qidi":
+    """--revert-host-fix: put QIDI's original back for every host file the
+    release carries and the printer has a version of the fix of."""
+    states = host_states(pr, files)
+    if not any(carried for _, carried, _, _ in states):
+        raise Stop("release %s does not carry QIDI's host files; give a "
+                   "release that has the host fix with --tag" % tag)
+    items = []
+    unknown = []
+    for hf, carried, state, live in states:
+        if not carried:
+            say("Printer host fix (%s): release %s does not carry it; it "
+                "stays as it is" % (hf["name"], tag))
+            continue
+        say("Printer host fix (%s): %s" % (hf["name"], host_label(state,
+                                                                   live)))
+        if state in ("fix", "older"):
+            path, sha, _ = files[hf["qidi"]]
+            items.append((hf, path, sha, live))
+        elif state in ("other", "missing"):
+            unknown.append(hf["name"])
+    if not items:
+        if unknown:
+            raise Stop("the printer's %s %s not a version this updater "
+                       "installs; not touching %s"
+                       % (" and ".join(unknown),
+                          "is" if len(unknown) == 1 else "are",
+                          "it" if len(unknown) == 1 else "them"))
         say("QIDI's original is already in place.  Nothing to do.")
         return 0
-    if state not in ("fix", "older"):
-        raise Stop("the printer's stepper_enable.py is not a version this "
-                   "updater installs; not touching it")
+    names = " and ".join(hf["name"] for hf, _, _, _ in items)
+    if unknown:
+        say("Left alone (not a version this updater installs): %s"
+            % ", ".join(unknown))
     if reason and not args.dry_run:
         raise Stop("not touching the printer: %s.  Run again when it is "
                    "idle" % reason)
     if args.dry_run:
-        say("Would put QIDI's stepper_enable.py back and restart the services.")
+        say("Would put QIDI's %s back and restart the services." % names)
         say("Dry run: nothing was stopped, uploaded or replaced.")
         return 0
-    path, sha, _ = files[HOST_QIDI_ASSET]
-    host_step(pr, "revert", path, sha, live, tag)
-    say("Klipper is ready.  stepper_enable.py is QIDI's original again.")
+    host_step(pr, "revert", items, tag)
+    say("Klipper is ready.  %s %s QIDI's original again."
+        % (names, "is" if len(items) == 1 else "are"))
     return 0
 
 
@@ -1382,7 +1468,7 @@ def wait_links(pr, chips, limit=LINK_WAIT):
 def run(args):
     term = Terminal()
     if args.revert_host_fix and (args.box or args.all or args.force):
-        raise Stop("--revert-host-fix restores the printer host file only; it "
+        raise Stop("--revert-host-fix restores the printer host files only; it "
                    "does not take --box, --all or --force")
     # Everything the updater learns about the Boxes comes from the printer,
     # so it logs in first; a refused login stops before any download.
@@ -1460,18 +1546,30 @@ def run(args):
                 % (box_number(section), serial))
     if boots:
         say("Bootloader device on USB: %s" % ", ".join(boots))
-    hstate, hlive = host_state(pr, files)
-    host_offer = HOST_FIX_ASSET in files
-    say("Printer host fix (stepper_enable.py): %s%s"
-        % (host_label(hstate, hlive), "" if host_offer or hstate == "missing"
-           else "; release %s does not carry it" % tag))
-    offered = host_offer and hstate in ("qidi", "older")
-    if args.host_fix and not offered and hstate != "fix":
-        # Asked for explicitly (often unattended): not doing it is a failure,
-        # reported before anything is changed.
+    hstates = host_states(pr, files)
+    for hf, carried, hstate, hlive in hstates:
+        say("Printer host fix (%s): %s%s"
+            % (hf["name"], host_label(hstate, hlive),
+               "" if carried or hstate == "missing"
+               else "; release %s does not carry it" % tag))
+    carried_states = [x for x in hstates if x[1]]
+    # Offered: every file the release carries that is QIDI's original or an
+    # older fix on this printer, in HOST_FIXES order.  A file in any other
+    # state is left alone.
+    offered = [(hf, hlive) for hf, carried, hstate, hlive in carried_states
+               if hstate in ("qidi", "older")]
+    if args.host_fix and not offered and not any(
+            x[2] == "fix" for x in carried_states):
+        # Asked for explicitly (often unattended): installing nothing when
+        # no file of the fix is in place is a failure, reported before
+        # anything is changed.  Files left alone (other, missing) do not
+        # count either way, so a run that installed what it could repeats
+        # cleanly.
         raise Stop("--host-fix: the host fix cannot be installed here (%s)"
-                   % ("release %s does not carry it" % tag if not host_offer
-                      else host_label(hstate, hlive)))
+                   % ("release %s does not carry it" % tag
+                      if not carried_states else
+                      "; ".join("%s: %s" % (hf["name"], host_label(st, lv))
+                                for hf, _, st, lv in carried_states)))
 
     # Klipper does not come up with a configured Box it cannot reach, and
     # box_flash.py refuses its normal path while a bootloader device is
@@ -1538,7 +1636,8 @@ def run(args):
                        "replace the firmware with QIDI's.  Refusing"
                        % (box_number(section), live, product))
 
-    want_host = choose_host(args, term, offered, args.dry_run)
+    want_host = choose_host(args, term, [hf["name"] for hf, _ in offered],
+                            args.dry_run)
     if not order and not want_host:
         say("Nothing to do.")
         return 0
@@ -1549,10 +1648,13 @@ def run(args):
             say("Would flash box %d through %s %s"
                 % (box_number(section), port_arg, port))
         if want_host:
-            say("Would install the printer host fix: %s (sha256 %s) replaces "
-                "%s, then the services restart%s"
-                % (HOST_FIX_ASSET, files[HOST_FIX_ASSET][1], HOST_FILE,
-                   " once the Boxes are done" if order else ""))
+            for i, (hf, _) in enumerate(offered):
+                last = i == len(offered) - 1
+                say("Would install the printer host fix: %s (sha256 %s) "
+                    "replaces %s%s"
+                    % (hf["fix"], files[hf["fix"]][1], host_path(hf),
+                       "" if not last else ", then the services restart%s"
+                       % (" once the Boxes are done" if order else "")))
         say("Dry run: nothing was stopped, uploaded, flashed or replaced.")
         return 0
 
@@ -1562,9 +1664,15 @@ def run(args):
     if want_host:
         # Its own step after the Boxes are back, so a printer that does not
         # come up ready is known to be the host change's doing.
-        path, sha, _ = files[HOST_FIX_ASSET]
-        host_step(pr, "install", path, sha, hlive, tag)
-        say("Klipper is ready.  The printer host fix is installed (%s)." % tag)
+        for hf, carried, hstate, hlive in carried_states:
+            if hstate in ("other", "missing"):
+                say("%s is left alone (%s)" % (hf["name"],
+                                               host_label(hstate, hlive)))
+        items = [(hf, files[hf["fix"]][0], files[hf["fix"]][1], hlive)
+                 for hf, hlive in offered]
+        host_step(pr, "install", items, tag)
+        say("Klipper is ready.  The printer host fix is installed (%s): %s."
+            % (tag, ", ".join(hf["name"] for hf, _ in offered)))
     return 0
 
 
@@ -1678,13 +1786,13 @@ def main():
                          "image")
     host = ap.add_mutually_exclusive_group()
     host.add_argument("--host-fix", action="store_true",
-                      help="install the printer host fix (stepper_enable.py) "
-                           "without asking")
+                      help="install the printer host fix (stepper_enable.py, "
+                           "gcode.py) without asking")
     host.add_argument("--no-host-fix", action="store_true",
-                      help="leave the printer host file alone")
+                      help="leave the printer host files alone")
     host.add_argument("--revert-host-fix", action="store_true",
-                      help="put QIDI's stepper_enable.py back (no Box is "
-                           "touched)")
+                      help="put QIDI's stepper_enable.py and gcode.py back "
+                           "(no Box is touched)")
     ap.add_argument("--forget", action="store_true",
                     help="delete the saved IP, user, password and host key")
     ap.add_argument("--log", help="transcript file (default: in the cache "

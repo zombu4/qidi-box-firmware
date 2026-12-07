@@ -59,16 +59,27 @@ The fixed file keeps QIDI's 300 ms whenever there is time for it, otherwise sche
 the move. On the printer it removed the `Timer too close` lines from homing; a Box feed after idle
 was not yet observed with it.
 
-The updater lists the file's state (QIDI's original, installed, an older version of the fix, or an
-unknown version) and asks whether to install it; `--host-fix` or `--no-host-fix` answers that.
-It writes the file only over QIDI's original or an older version of the fix, recognised by
-sha256, so a file changed by a QIDI software update is reported and left alone. It does so only
-on an idle printer whose Klipper is ready, after the Boxes if any are flashed in the same run:
-it checks the upload's sha256, compiles it with the printer's own Klipper Python, keeps a backup
-in `~/qidi-box-update`, restarts the printer's services and waits for Klipper. If Klipper does
-not come back ready, the old file is put back. Being ready shows the file loads; the motor timing
-itself only runs when a motor moves. `qidi-box-update --revert-host-fix` puts QIDI's original
-back (the release carries it as `stepper_enable.qidi.py`).
+The second file is Klipper's `klippy/gcode.py`. Klipper writes every g-code reply into a
+pseudo-terminal (`~/printer_data/comms/klippy.serial`) that nothing on the Max 4 reads; once its
+buffer is full, the write fails and `klippy.log` gets a `BlockingIOError` traceback, once per
+Klipper start. The fixed file catches that case, logs one line ("g-code pty not read; replies
+paused until input") and pauses the replies until something writes g-code into the terminal, as
+Klipper already did after the first failure. On the printer, a flood of replies gave that line
+and no traceback, and g-code written into the terminal afterwards still got its reply.
+
+The updater lists each file's state (QIDI's original, installed, an older version of the fix, or
+an unknown version) and asks once whether to install the files that can be; `--host-fix` or
+`--no-host-fix` answers that. It writes a file only over QIDI's original or an older version of
+its fix, recognised by sha256, so a file changed by a QIDI software update is reported and left
+alone. It does so only on an idle printer whose Klipper is ready, after the Boxes if any are
+flashed in the same run: it checks each upload's sha256, compiles and loads it with the printer's
+own Klipper Python, keeps a backup of each file in `~/qidi-box-update`, replaces the files,
+restarts the printer's services once and waits for Klipper. If Klipper does not come back ready,
+every replaced file is put back. Being ready shows the files load; the motor timing itself only
+runs when a motor moves. `qidi-box-update --revert-host-fix` puts QIDI's originals back (the
+release carries them as `stepper_enable.qidi.py` and `gcode.qidi.py`). When a fix changes, the
+sha256 of its previous version goes into `HOST_FIXES` in `tools/update_boxes.py`, so the updater
+still recognises it.
 
 The one-liner trusts this repository and GitHub's TLS; everything it downloads after that is
 checked against the release's checksums.
@@ -130,7 +141,7 @@ Unpack the toolchain into `./toolchain/` instead and `./build.sh` finds it. The 
 <https://developer.arm.com/downloads/-/gnu-rm>.
 
 CI builds both variants from a clean checkout on every push. On a `v*` tag it publishes a
-release with the fixed image, `tools/update_boxes.py`, `tools/box_flash.py`, the two printer
+release with the fixed image, `tools/update_boxes.py`, `tools/box_flash.py`, the four printer
 host files from `host/` (checked against their pinned sha256 first) and their `SHA256SUMS`.
 
 ## Flashing
@@ -149,7 +160,7 @@ build.sh      builds either variant
 install.sh    one-line installer of the updater (Linux, macOS)
 install.ps1   one-line installer of the updater (Windows)
 tools/        update_boxes.py (the updater) and box_flash.py (per-Box flasher, runs on the printer)
-host/         printer host fix: stepper_enable.py (fixed) and stepper_enable.qidi.py (QIDI's)
+host/         printer host fix: stepper_enable.py, gcode.py (fixed) and their .qidi.py (QIDI's)
 src/          the six QIDI Box modules
 klipper/      upstream Klipper (ae227d485cda) with the Box modifications
 DEFECTS.md    the defects, with addresses

@@ -51,16 +51,16 @@ that is the evidence for what it does.
 
 Copyright in QIDI's own original code remains with QIDI Technology Co., Ltd.
 Nothing in this repository transfers it, and no QIDI firmware image is
-distributed here (the one QIDI file included, a GPLv3 Klipper host file, is
-described under "The printer host file" below). What is published is the source written in this repository to
+distributed here (the two QIDI files included, GPLv3 Klipper host files, are
+described under "The printer host files" below). What is published is the source written in this repository to
 describe and to correct that behaviour.
 
 Because QIDI's Box firmware is itself built from Klipper, it is a GPLv3
 derivative work, and the GPL obliges whoever distributes it to offer its
 corresponding source under the same terms.
 
-The printer host file
----------------------
+The printer host files
+----------------------
 
 host/stepper_enable.qidi.py is klippy/extras/stepper_enable.py exactly as QIDI
 ships it on the Max 4's host computer: Klipper's file (Copyright (C)
@@ -74,6 +74,17 @@ scheduled no earlier than 0.1 s ahead of the controller's present time and of
 that motor's last disable, and never after the move. The file's own header is
 left as QIDI's so that it stays byte for byte the file that was tested on the
 printer; this notice and the README record the modification.
+
+host/gcode.qidi.py is klippy/gcode.py exactly as QIDI ships it on the Max 4's
+host computer: Klipper's file (Copyright (C) 2016-2021 Kevin O'Connor) with
+QIDI's changes. It is Klipper code and so GPLv3; it is redistributed
+unchanged, as the source of that file and as the updater's restore copy.
+
+host/gcode.py is that file modified in this repository on 2026-12-07
+(Copyright (C) 2026 zombu4, GNU GPL version 3): when a g-code reply cannot be
+written because nothing reads Klipper's g-code pseudo-terminal, it logs one
+line instead of a traceback and pauses the replies until input arrives. Its
+header is left as QIDI's for the same reason as above.
 
 Third-party material
 --------------------
