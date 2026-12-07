@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Update both QIDI Max 4 filament Boxes to the newest published firmware.
+"""Update the QIDI Max 4 filament Boxes to the newest published firmware.
 
 Runs on Linux, macOS and Windows.  It asks for the printer's IP address, the
 SSH user name and the password, remembers them, and does everything else on
-its own: it downloads the newest release of the Box firmware, checks every
-file against the release's SHA256SUMS, logs in to the printer, refuses to do
-anything while a print is running, stops the printer's services, flashes
-box2 and then box1 with box_flash.py, points box.cfg at the Boxes' new
-USB names, and starts the services again.
+its own: it logs in to the printer, downloads the newest release of the Box
+firmware and checks every file against the release's SHA256SUMS, finds the
+Boxes the printer has (the [mcu mcu_boxN] sections of its box.cfg), lists
+them and asks whether to update all of them or particular ones, refuses to
+do anything while a print is running, stops the printer's services, flashes
+the chosen Boxes with box_flash.py, points box.cfg at their new USB names,
+and starts the services again.
 
 The Boxes are USB devices of the printer's own host board, not of this
 computer, so the flashing itself runs on the printer; this program drives it
@@ -17,6 +19,8 @@ Usage:
     qidi-box-update                 update to the newest release
     qidi-box-update --dry-run       check everything, change nothing
     qidi-box-update --tag v1.1.0    use a given release
+    qidi-box-update --all           update every Box without asking
+    qidi-box-update --box 2         update box 2 only (repeatable)
     qidi-box-update --forget        delete the saved IP, user and password
 """
 
@@ -60,8 +64,10 @@ BOX_LINK_PREFIX = "usb-Klipper_QIDI_BOX_"
 BOOT_PATTERNS = ("usb-*_Virtual_ComPort_*", "usb-*MKS_COLOR*_BOOT*")
 QIDI_UPDATE_DIR = "/home/qidi/update"
 MOONRAKER = "http://localhost:7125"
-# box2 first: the order proved by hand on this printer.
-FLASH_ORDER = ("mcu_box2", "mcu_box1")
+# Boxes are flashed highest number first (box2 before box1: the order proved
+# by hand on a two-Box printer), a Box sitting in its bootloader before all.
+# How long to wait for a flashed Box's Klipper link before re-pointing.
+LINK_WAIT = 30
 PASSWORD_ENV = "QIDI_BOX_PASSWORD"
 
 
@@ -147,7 +153,7 @@ class Terminal:
         self.tin = None
         self.tout = None
         if os.name == "nt":
-            self.ok = True
+            self.ok = sys.stdin is not None and sys.stdin.isatty()
             return
         try:
             self.tin = open("/dev/tty", "r")
@@ -162,7 +168,10 @@ class Terminal:
                        "%s for the password" % PASSWORD_ENV)
         shown = "%s [%s]: " % (prompt, default) if default else prompt + ": "
         if os.name == "nt":
-            answer = input(shown)
+            try:
+                answer = input(shown)
+            except EOFError:
+                raise Stop("the console closed while asking for %s" % prompt)
         else:
             self.tout.write(shown)
             self.tout.flush()
@@ -500,6 +509,8 @@ class Printer:
             raise Stop("the printer refused the user name or password")
         except (paramiko.SSHException, OSError) as e:
             raise Stop("cannot connect to %s over SSH: %s" % (self.ip, e))
+        # The release download and the questions leave the session idle.
+        c.get_transport().set_keepalive(30)
         self.client = c
 
     def reconnect(self):
@@ -605,14 +616,19 @@ def read_box_cfg(pr):
 
 
 def cfg_serials(text):
-    """{section: (line index, link name, chip serial)} for the Box mcus."""
+    """{section: (line index, link name, chip serial)} for the Box mcus.
+
+    Every [mcu mcu_boxN] section must carry a by-id Klipper Box serial line;
+    one that does not is a Stop, never silently left out."""
     lines = text.split("\n")
     out = {}
+    headers = []
     section = None
     for i, line in enumerate(lines):
-        m = re.match(r"^\[mcu (mcu_box\d+)\]\s*$", line)
+        m = re.match(r"^\[mcu (mcu_box\d+)\]\s*$", line.rstrip("\r"))
         if m:
             section = m.group(1)
+            headers.append(section)
             continue
         if line.startswith("["):
             section = None
@@ -624,7 +640,17 @@ def cfg_serials(text):
                 raise Stop("box.cfg [mcu %s] serial line is not a Klipper "
                            "Box link: %s" % (section, line))
             out[section] = (i, m.group(1), parsed[1])
+    for section in headers:
+        if section not in out:
+            raise Stop("box.cfg [mcu %s] has no %s/usb-Klipper_... serial "
+                       "line; not touching a box.cfg laid out otherwise"
+                       % (section, BYID))
     return out
+
+
+def box_number(section):
+    """mcu_box12 -> 12."""
+    return int(section[len("mcu_box"):])
 
 
 def list_links(pr):
@@ -831,13 +857,14 @@ def flasher_running(pr):
     return True             # matched, or pgrep failed: assume running
 
 
-def recover(pr, backup, flashing):
+def recover(pr, backup, flashing, flashed=False):
     """Put the printer back into service after a failed or interrupted step.
 
     Never raises Stop: every step is tried and reported.  The services are
     NOT started while a box_flash.py may still be running, because
     qidi-client re-flashes Boxes on its own and must not meet a Box
-    mid-flash."""
+    mid-flash.  'flashed' says a flash has already run, so the recovery
+    route for a Box that did not come back is printed as well."""
     say("Putting the printer back into service")
     try:
         pr.reconnect()
@@ -846,7 +873,7 @@ def recover(pr, backup, flashing):
             "stopped.  On the printer, first check that 'pgrep -f "
             "box_flash.py' prints nothing, then run:\n"
             "  sudo systemctl start qidi-client moonraker klipper" % e)
-        if flashing:
+        if flashing or flashed:
             say(recovery_text(IMAGE_ASSET))
         return
     if flashing and flasher_running(pr):
@@ -876,7 +903,7 @@ def recover(pr, backup, flashing):
     if not start_services(pr):
         say("  not every service started; on the printer run:\n"
             "  sudo systemctl start qidi-client moonraker klipper")
-    if flashing:
+    if flashing or flashed:
         say(recovery_text(IMAGE_ASSET))
 
 
@@ -912,18 +939,81 @@ def credentials(args, term):
     return ip, user, password, from_store
 
 
+def parse_choice(answer, numbers):
+    """The set of Box numbers an answer names, or None when it is not valid.
+
+    "" or "a"/"all" is every Box; otherwise numbers separated by commas or
+    spaces, each one listed."""
+    a = answer.strip().lower()
+    if a in ("", "a", "all"):
+        return set(numbers)
+    picked = set()
+    for part in re.split(r"[,\s]+", re.sub(r"(?:mcu_)?box\s*", "", a)):
+        if not part:
+            continue
+        if not part.isdigit() or int(part) not in numbers:
+            return None
+        picked.add(int(part))
+    return picked or None
+
+
+def choose_boxes(args, term, numbers, dry_run):
+    """Which Box numbers to update: from --all / --box, or asked."""
+    if args.all and args.box:
+        raise Stop("give either --all or --box, not both")
+    if args.box:
+        picked = set()
+        for b in args.box:
+            n = b.lower()
+            for prefix in ("mcu_box", "box"):
+                if n.startswith(prefix):
+                    n = n[len(prefix):]
+                    break
+            if not n.isdigit() or int(n) not in numbers:
+                raise Stop("--box %s: this printer has no such Box (it has "
+                           "%s)" % (b, ", ".join("box %d" % x
+                                                 for x in numbers)))
+            picked.add(int(n))
+        return picked
+    if args.all:
+        return set(numbers)
+    if not term.ok:
+        if dry_run:
+            say("No terminal to ask on: the dry run plans every Box.")
+            return set(numbers)
+        raise Stop("no terminal to ask which Boxes to update; pass --all or "
+                   "--box N")
+    if len(numbers) == 1:
+        a = term.ask("Update box %d? (y/n)" % numbers[0], "y").lower()
+        return set(numbers) if a in ("y", "yes") else set()
+    for _ in range(3):
+        a = term.ask("Update which Boxes? a = all, or the numbers, e.g. %d"
+                     % numbers[-1], "a")
+        picked = parse_choice(a, numbers)
+        if picked is not None:
+            return picked
+        say("Not understood: %r.  Answer a, or Box numbers from the list."
+            % a)
+    raise Stop("no valid answer to which Boxes to update")
+
+
+def wait_links(pr, chips, limit=LINK_WAIT):
+    """Wait until every chip in chips is on USB as a Klipper Box."""
+    end = time.time() + limit
+    while True:
+        if chips <= set(box_links(list_links(pr))):
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(3)
+
+
 def run(args):
     term = Terminal()
     ip, user, password, from_store = credentials(args, term)
 
-    tag, files = download_release(args.tag)
-    image_path, image_sha, image_data = files[IMAGE_ASSET]
-    flasher_path, flasher_sha, _ = files[FLASHER_ASSET]
-    product = image_product_string(image_data)
-    build = image_build_versions(image_data)
-    say("Image USB product string: %s" % product)
-    say("Image build: %s" % build)
-
+    # Everything the updater learns about the Boxes comes from the printer,
+    # so it logs in first; a refused login stops before any download.
     pr = Printer(ip, user, password)
     say("Connecting to %s@%s" % (user, ip))
     pr.connect()
@@ -934,21 +1024,29 @@ def run(args):
         where = save_config(ip, user, password)
         say("Login saved.  Password stored in %s" % where)
 
+    tag, files = download_release(args.tag)
+    image_path, image_sha, image_data = files[IMAGE_ASSET]
+    flasher_path, flasher_sha, _ = files[FLASHER_ASSET]
+    product = image_product_string(image_data)
+    build = image_build_versions(image_data)
+    say("Image USB product string: %s" % product)
+    say("Image build: %s" % build)
+
     reason = safety_gate(pr)
     if reason:
-        if args.dry_run:
-            say("Safety gate: would refuse - %s" % reason)
-        else:
-            raise Stop("not touching the printer: %s.  Run again when it is "
-                       "idle" % reason)
+        say("Safety gate: %s - %s" % ("would refuse" if args.dry_run
+                                      else "refuses", reason))
     else:
         say("Safety gate: the printer is idle")
 
+    # The Boxes this printer has: the [mcu mcu_boxN] sections of box.cfg,
+    # which the printer's own client writes from the USB names.
     text = read_box_cfg(pr)
     cfg = cfg_serials(text)
-    if set(cfg) != set(FLASH_ORDER):
-        raise Stop("box.cfg has Box sections %s; expected exactly %s"
-                   % (sorted(cfg), sorted(FLASH_ORDER)))
+    if not cfg:
+        raise Stop("box.cfg has no [mcu mcu_boxN] section: no Box is "
+                   "configured on this printer")
+    sections = sorted(cfg, key=box_number)
     names = list_links(pr)
     boxes = box_links(names)
     boots = boot_links(names)
@@ -956,58 +1054,92 @@ def run(args):
     for serial, (name, _) in boxes.items():
         if serial not in known:
             raise Stop("Box link %s belongs to no section of box.cfg" % name)
-    plan = {}
-    for section in FLASH_ORDER:
-        _, _, serial = cfg[section]
-        if serial in boxes:
-            link, live = boxes[serial]
-            plan[section] = ("--klipper-port", "%s/%s" % (BYID, link), live)
-            say("%s: chip %s, running %s" % (section, serial, live))
-        elif len(boots) == 1:
-            plan[section] = ("--boot-port", "%s/%s" % (BYID, boots[0]), None)
-            say("%s: chip %s has no Klipper link; one bootloader device is "
-                "present (%s) and will be used" % (section, serial, boots[0]))
+    linked = [s for s in sections if cfg[s][2] in boxes]
+    absent = [s for s in sections if s not in linked]
+    live_builds = live_build_versions(pr, linked) if linked else {}
+    current = set()
+    say("Boxes on this printer:")
+    for section in sections:
+        serial = cfg[section][2]
+        if section in linked:
+            live = boxes[serial][1]
+            lb = live_builds.get(section)
+            m = re.search(r"note: (\S+)", lb or "")
+            if live == product and lb == build:
+                current.add(section)
+            say("  box %d  chip %s  running %s, build %s%s"
+                % (box_number(section), serial, live,
+                   m.group(1) if m else "unknown (klippy not ready)",
+                   "  (already this release)" if section in current else ""))
         else:
-            raise Stop("%s: chip %s is not on USB as a Klipper Box, and %d "
-                       "bootloader devices are present"
-                       % (section, serial, len(boots)))
-    if sum(1 for p in plan.values() if p[0] == "--boot-port") > 1:
-        raise Stop("more than one Box is missing and only one bootloader "
-                   "device is present")
-    if any(p[0] == "--boot-port" for p in plan.values()):
-        # box_flash.py's normal path refuses while a bootloader device is
-        # present, so the Box in its bootloader is flashed first.
-        order = sorted(FLASH_ORDER, key=lambda s: plan[s][0] != "--boot-port")
-    else:
-        order = list(FLASH_ORDER)
+            say("  box %d  chip %s  not on USB as a Klipper Box"
+                % (box_number(section), serial))
+    if boots:
+        say("Bootloader device on USB: %s" % ", ".join(boots))
+
+    # Klipper does not come up with a configured Box it cannot reach, and
+    # box_flash.py refuses its normal path while a bootloader device is
+    # present; so the only absent Box allowed is the one sitting in the
+    # single bootloader device, and it must be among those flashed.
+    if len(absent) > 1 or (absent and len(boots) != 1):
+        raise Stop("%s not on USB as Klipper%s.  Plug in and power every "
+                   "Box box.cfg names, or let the printer's client remove "
+                   "the missing one from box.cfg, then run again"
+                   % (", ".join("box %d" % box_number(s) for s in absent),
+                      "" if not boots else
+                      ", and %d bootloader device(s) present" % len(boots)))
+    if boots and not absent:
+        raise Stop("a bootloader device is on USB (%s) while every Box "
+                   "answers as Klipper; box_flash.py refuses to flash "
+                   "beside it.  Remove that device, then run again"
+                   % ", ".join(boots))
+    if reason and not args.dry_run:
+        raise Stop("not touching the printer: %s.  Run again when it is "
+                   "idle" % reason)
+
+    picked = choose_boxes(args, term, [box_number(s) for s in sections],
+                          args.dry_run)
+    chosen = [s for s in sections if box_number(s) in picked]
+    if not chosen:
+        say("No Box chosen.  Nothing to do.")
+        return 0
+    if absent and absent[0] not in chosen:
+        raise Stop("box %d is not on USB and the bootloader device may be "
+                   "it; choose box %d as well, or plug it back in"
+                   % (box_number(absent[0]), box_number(absent[0])))
+    plan = {}
+    for section in chosen:
+        if section in linked:
+            link, live = boxes[cfg[section][2]]
+            plan[section] = ("--klipper-port", "%s/%s" % (BYID, link), live)
+        else:
+            plan[section] = ("--boot-port", "%s/%s" % (BYID, boots[0]), None)
+    order = sorted(chosen, key=lambda s: (plan[s][0] != "--boot-port",
+                                          -box_number(s)))
+    label = ", ".join("box %d" % box_number(s) for s in order)
 
     # qidiclient re-flashes a Box with QIDI's own image when the numbers it
     # reads from the product string change.  Refuse before anything stops.
     for section, (_, _, live) in plan.items():
         if live is not None and product_base(live) != product_base(product):
-            raise Stop("%s runs %s and the image is %s: the part before '-' "
-                       "differs, and the printer's own client would then "
+            raise Stop("box %d runs %s and the image is %s: the part before "
+                       "'-' differs, and the printer's own client would then "
                        "replace the firmware with QIDI's.  Refusing"
-                       % (section, live, product))
+                       % (box_number(section), live, product))
 
     # A Box is current only when it reports this image's exact build (its
     # build_versions, which carry the build note) and the same USB product
     # string; anything else, including "klippy not ready", is not current.
-    live_builds = live_build_versions(pr, FLASH_ORDER)
-    current = [s for s, (_, _, live) in plan.items()
-               if live == product and live_builds.get(s) == build]
-    for section in FLASH_ORDER:
-        say("%s build: %s" % (section, live_builds.get(section)
-                              or "unknown (klippy not ready)"))
-    if len(current) == len(plan) and not args.force:
-        say("Both Boxes already run this build.  Nothing to do (--force "
-            "flashes anyway).")
+    if set(chosen) <= current and not args.force:
+        say("%s already run%s this build.  Nothing to do (--force flashes "
+            "anyway)." % (label, "s" if len(chosen) == 1 else ""))
         return 0
 
     if args.dry_run:
         for section in order:
             port_arg, port, _ = plan[section]
-            say("Would flash %s through %s %s" % (section, port_arg, port))
+            say("Would flash box %d through %s %s"
+                % (box_number(section), port_arg, port))
         say("Dry run: nothing was stopped, uploaded or flashed.")
         return 0
 
@@ -1064,7 +1196,17 @@ def run(args):
                       flasher_remote, local_dir)
             time.sleep(3)
         phase = "putting the printer back into service"
-        time.sleep(5)
+        flashed = {cfg[s][2] for s in order}
+        if not wait_links(pr, flashed):
+            now = box_links(list_links(pr))
+            lost = ["box %d (chip %s)" % (box_number(s), cfg[s][2])
+                    for s in order if cfg[s][2] not in now]
+            stray = [name for serial, (name, _) in now.items()
+                     if serial not in known]
+            raise Stop("%s did not appear on USB as Klipper within %d s%s"
+                       % (", ".join(lost), LINK_WAIT,
+                          "" if not stray else "; a Box with a chip box.cfg "
+                          "does not name is on USB: %s" % ", ".join(stray)))
         changed, _ = repoint_cfg(pr, read_box_cfg(pr))
         say("box.cfg: %s" % (", ".join(changed) or "serial lines unchanged"))
         say("Starting %s" % " ".join(SERVICES_START))
@@ -1072,20 +1214,23 @@ def run(args):
             raise Stop("not every service started")
     except Stop as e:
         say("FAILED while %s: %s" % (phase, e))
-        recover(pr, backup, flashing=(phase == "flashing"))
+        recover(pr, backup, flashing=(phase == "flashing"),
+                flashed=(phase != "stopping the services"))
         raise Stop("the update did not complete; see the log")
     except KeyboardInterrupt:
         if phase == "flashing":
             say("INTERRUPTED during a flash.  box_flash.py keeps running on "
                 "the printer by design: do not power off the printer or "
                 "unplug a Box.")
-        recover(pr, backup, flashing=(phase == "flashing"))
+        recover(pr, backup, flashing=(phase == "flashing"),
+                flashed=(phase != "stopping the services"))
         raise
     ok, state = wait_ready(pr)
     if not ok:
         raise Stop("klippy did not report ready within 3 minutes (last "
                    "state %r); check the printer's screen" % state)
-    say("Klipper is ready.  Both Boxes run %s (%s)." % (product, tag))
+    say("Klipper is ready.  %s now run%s %s (%s)."
+        % (label, "s" if len(order) == 1 else "", product, tag))
     return 0
 
 
@@ -1099,8 +1244,14 @@ def main():
     ap.add_argument("--tag", help="release tag (default: the newest)")
     ap.add_argument("--dry-run", action="store_true",
                     help="check everything, change nothing")
+    ap.add_argument("--all", action="store_true",
+                    help="update every Box without asking")
+    ap.add_argument("--box", action="append", metavar="N",
+                    help="update box N only (mcu_boxN in box.cfg); "
+                         "repeat for more than one")
     ap.add_argument("--force", action="store_true",
-                    help="flash even when both Boxes already run the image")
+                    help="flash even when the chosen Boxes already run the "
+                         "image")
     ap.add_argument("--forget", action="store_true",
                     help="delete the saved IP, user, password and host key")
     ap.add_argument("--log", help="transcript file (default: in the cache "

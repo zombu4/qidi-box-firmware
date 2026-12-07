@@ -10,7 +10,7 @@ extensions, interrupt buttons, static outputs, EXTI dispatch and an FM17550 RFID
 reports its USB product string as `QIDI_BOX_V2_1.2.1-F5`. The prebuilt image is on the
 [releases page](../../releases).
 
-## Updating both Boxes
+## Updating the Boxes
 
 Linux or macOS:
 
@@ -29,11 +29,17 @@ the system keyring, or in a file readable only by you where there is none). Afte
 `qidi-box-update` to update to the newest release; `--dry-run` checks everything and changes
 nothing.
 
-What it does: downloads the newest release and checks every file against its `SHA256SUMS`;
-refuses while the printer is printing, paused or busy; stops the printer's services; flashes
-box2 and then box1 on the printer with `tools/box_flash.py`, accepting a Box only when the
-flash succeeded and the restarted Box reports the image's own identify data; points `box.cfg` at the Boxes' new USB
-names; starts the services and waits for Klipper. On a failure it points `box.cfg` at whichever
+It finds the Boxes itself: after logging in it reads the printer's `box.cfg`, which has one
+`[mcu mcu_boxN]` section per Box, lists each one with its chip serial, the firmware it runs and
+whether it already runs the release, and asks whether to update all of them or particular ones
+(one Box: yes or no). `--all` or `--box N` answers that without asking.
+
+What it does: logs in, downloads the newest release and checks every file against its
+`SHA256SUMS`; refuses while the printer is printing, paused or busy, or while a configured Box
+is missing from USB; stops the printer's services; flashes the chosen Boxes, highest number
+first, on the printer with `tools/box_flash.py`, accepting a Box only when the flash succeeded
+and the restarted Box reports the image's own identify data; points `box.cfg` at the Boxes' new
+USB names; starts the services and waits for Klipper. On a failure it points `box.cfg` at whichever
 Boxes are on USB, puts the printer back into service and prints the recovery steps — except
 while a flash may still be running, when it leaves the services stopped and says so, because
 the printer's own client must not meet a Box mid-flash. Needs Python 3.8 or newer on your computer.

@@ -110,7 +110,7 @@ jobs:
           \`box-fixed.bin\` is the Box firmware with the defect fixes compiled in. Its
           sha256 is in SHA256SUMS.
 
-          To update both Boxes from Linux or macOS:
+          To update the Boxes from Linux or macOS:
           \`curl -fsSL https://raw.githubusercontent.com/zombu4/qidi-box-firmware/main/install.sh | bash\`
           From Windows PowerShell:
           \`irm https://raw.githubusercontent.com/zombu4/qidi-box-firmware/main/install.ps1 | iex\`
