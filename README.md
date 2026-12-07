@@ -24,8 +24,10 @@ Windows PowerShell:
 irm https://raw.githubusercontent.com/zombu4/qidi-box-firmware/main/install.ps1 | iex
 ```
 
-It asks for the printer's IP address, SSH user and password, and remembers them (password in
-the system keyring, or in a file readable only by you where there is none). After that, run
+It asks for the printer's IP address once and logs in with QIDI's default SSH login (`qidi` /
+`qiditech`). Only if the printer refuses that does it ask for the user and password; a typed
+password is remembered (in the system keyring, or in a file readable only by you where there is
+none). After that, run
 `qidi-box-update` to update to the newest release; `--dry-run` checks everything and changes
 nothing.
 

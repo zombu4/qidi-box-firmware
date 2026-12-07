@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Update the QIDI Max 4 filament Boxes to the newest published firmware.
 
-Runs on Linux, macOS and Windows.  It asks for the printer's IP address, the
-SSH user name and the password, remembers them, and does everything else on
-its own: it logs in to the printer, downloads the newest release of the Box
+Runs on Linux, macOS and Windows.  It asks for the printer's IP address once
+and logs in with QIDI's default SSH login (qidi / qiditech); only when the
+printer refuses that does it ask for the user name and password.  It
+remembers the login and does everything else on its own: it logs in to the printer, downloads the newest release of the Box
 firmware and checks every file against the release's SHA256SUMS, finds the
 Boxes the printer has (the [mcu mcu_boxN] sections of its box.cfg), lists
 them and asks whether to update all of them or particular ones, refuses to
@@ -69,10 +70,18 @@ MOONRAKER = "http://localhost:7125"
 # How long to wait for a flashed Box's Klipper link before re-pointing.
 LINK_WAIT = 30
 PASSWORD_ENV = "QIDI_BOX_PASSWORD"
+# The Max 4's stock SSH login, tried before asking.  QIDI does not publish
+# it; the owner's printer accepts it and a community Max 4 guide gives it.
+DEFAULT_USER = "qidi"
+DEFAULT_PASSWORD = "qiditech"
 
 
 class Stop(Exception):
     """A refusal or failure, reported as one sentence, never a traceback."""
+
+
+class LoginRefused(Stop):
+    """The printer refused the user name or password (and nothing else)."""
 
 
 # ------------------------------------------------------------ paths, log
@@ -289,17 +298,38 @@ def saved_password(cfg):
     return cfg.get("password")
 
 
-def save_config(ip, user, password):
+def save_config(ip, user, password=None):
+    """Save IP and user, and the password unless it is None.
+
+    The password goes to the system keyring, else into the 0600 config
+    file.  Keyring entries that would no longer be read (a replaced
+    ip/user pair, or this pair when its password is not in the keyring) are
+    deleted, so an old password can never win over the one saved now."""
+    old = load_config()
     cfg = {"ip": ip, "user": user}
-    where = None
     kr = keyring_module()
-    if kr is not None:
+    key = "%s@%s" % (user, ip)
+    where = None
+    if kr is not None and password is not None:
         try:
-            kr.set_password(KEYRING_SERVICE, "%s@%s" % (user, ip), password)
+            kr.set_password(KEYRING_SERVICE, key, password)
             where = "the system keyring"
         except Exception:
             where = None
-    if where is None:
+    if kr is not None:
+        stale = []
+        if old.get("ip") and old.get("user"):
+            okey = "%s@%s" % (old["user"], old["ip"])
+            if okey != key:
+                stale.append(okey)
+        if where is None:
+            stale.append(key)
+        for k in stale:
+            try:
+                kr.delete_password(KEYRING_SERVICE, k)
+            except Exception:
+                pass
+    if password is not None and where is None:
         cfg["password"] = password
         where = ("%s (readable only by you, but not encrypted)"
                  % os.path.join(config_dir(), CONFIG_FILE))
@@ -486,29 +516,44 @@ class Printer:
         if os.path.exists(kh):
             c.load_host_keys(kh)
 
+        new_key = []
+
         class FirstUse(paramiko.MissingHostKeyPolicy):
             # Trust on first use only: a key that is already known and has
-            # changed is refused by paramiko before this is consulted.
+            # changed is refused by paramiko before this is consulted.  The
+            # key is written to known_hosts only once a login succeeds, so a
+            # mistyped IP leaves nothing behind.
             def missing_host_key(self, client, hostname, key):
                 client.get_host_keys().add(hostname, key.get_name(), key)
-                client.save_host_keys(kh)
-                if os.name != "nt":
-                    os.chmod(kh, 0o600)
-                say("Printer host key stored on first connection (%s %s)"
-                    % (key.get_name(), key.get_fingerprint().hex()))
+                new_key.append(key)
 
         c.set_missing_host_key_policy(FirstUse())
         try:
             c.connect(self.ip, username=self.user, password=self.password,
                       timeout=15, allow_agent=False, look_for_keys=False)
         except paramiko.BadHostKeyException:
+            c.close()
             raise Stop("the printer's SSH host key has changed since the "
                        "first connection; refusing.  If the printer was "
                        "reinstalled, run with --forget and try again")
         except paramiko.AuthenticationException:
-            raise Stop("the printer refused the user name or password")
+            c.close()
+            raise LoginRefused("the printer refused the login %s"
+                               % self.user)
         except (paramiko.SSHException, OSError) as e:
+            c.close()
             raise Stop("cannot connect to %s over SSH: %s" % (self.ip, e))
+        if new_key:
+            try:
+                c.save_host_keys(kh)
+                if os.name != "nt":
+                    os.chmod(kh, 0o600)
+            except OSError as e:
+                c.close()
+                raise Stop("cannot store the printer's host key in %s: %s"
+                           % (kh, e))
+            say("Printer host key stored on first login (%s %s)"
+                % (new_key[0].get_name(), new_key[0].get_fingerprint().hex()))
         # The release download and the questions leave the session idle.
         c.get_transport().set_keepalive(30)
         self.client = c
@@ -919,24 +964,70 @@ def recovery_text(image):
 
 # --------------------------------------------------------------- main
 
-def credentials(args, term):
+def login(args, term):
+    """Log in to the printer; return (printer, ip, user, password, source).
+
+    Tried in order, each a real SSH login, the first accepted wins: the
+    password in the environment (alone: unattended use never prompts), else
+    the saved login for this IP and user, then QIDI's default login, then
+    user and password asked up to three times.  Only a refused login moves
+    on; an unreachable printer or a changed host key stops at once."""
     cfg = load_config()
+    env_pw = os.environ.get(PASSWORD_ENV)
     ip = args.ip or cfg.get("ip")
-    user = args.user or cfg.get("user")
-    password = os.environ.get(PASSWORD_ENV)
-    from_store = False
-    if not password and not args.ip and not args.user:
-        password = saved_password(cfg)
-        from_store = bool(password)
     if not ip:
+        if env_pw or not term.ok:
+            raise Stop("no printer IP address saved; pass --ip")
         ip = term.ask("Printer IP address")
-    if not user:
-        user = term.ask("SSH user name", "qidi")
-    if not password:
+        if not ip:
+            raise Stop("the printer's IP address is needed")
+    saved_user = cfg.get("user") if cfg.get("ip") == ip else None
+    if env_pw:
+        attempts = [(args.user or saved_user or DEFAULT_USER, env_pw, "env")]
+    else:
+        attempts = []
+        if saved_user and args.user in (None, saved_user):
+            pw = saved_password(cfg)
+            if pw:
+                attempts.append((saved_user, pw, "saved"))
+        attempts.append((args.user or DEFAULT_USER, DEFAULT_PASSWORD,
+                         "default"))
+    tried = set()
+    what = {"env": "password from %s" % PASSWORD_ENV, "saved": "saved login",
+            "default": "QIDI's default login", "typed": "login as typed"}
+
+    def attempt(user, password, source):
+        if (user, password) in tried:
+            say("That login was already refused.")
+            return None
+        tried.add((user, password))
+        say("Logging in to %s@%s (%s)" % (user, ip, what[source]))
+        pr = Printer(ip, user, password)
+        try:
+            pr.connect()
+            return pr
+        except LoginRefused as e:
+            say("  %s" % e)
+            time.sleep(1)
+            return None
+
+    for user, password, source in attempts:
+        pr = attempt(user, password, source)
+        if pr:
+            return pr, ip, user, password, source
+    if env_pw:
+        raise Stop("the printer refused the password from %s" % PASSWORD_ENV)
+    if not term.ok:
+        raise Stop("the printer refused the login and there is no terminal "
+                   "to ask on; pass --user and set %s" % PASSWORD_ENV)
+    for _ in range(3):
+        user = term.ask("SSH user name", args.user or DEFAULT_USER)
         password = term.secret("SSH password for %s@%s" % (user, ip))
-    if not ip or not user or not password:
-        raise Stop("IP address, user name and password are all needed")
-    return ip, user, password, from_store
+        if user and password:
+            pr = attempt(user, password, "typed")
+            if pr:
+                return pr, ip, user, password, "typed"
+    raise Stop("the printer refused every login tried")
 
 
 def parse_choice(answer, numbers):
@@ -1010,19 +1101,27 @@ def wait_links(pr, chips, limit=LINK_WAIT):
 
 def run(args):
     term = Terminal()
-    ip, user, password, from_store = credentials(args, term)
-
     # Everything the updater learns about the Boxes comes from the printer,
     # so it logs in first; a refused login stops before any download.
-    pr = Printer(ip, user, password)
-    say("Connecting to %s@%s" % (user, ip))
-    pr.connect()
+    pr, ip, user, password, source = login(args, term)
     resolve_remote_paths(pr)
-    # A password handed in through the environment is for unattended use and
-    # is not written anywhere; one typed at the prompt is saved, as asked.
-    if not from_store and not os.environ.get(PASSWORD_ENV):
+    # A password from the environment is for unattended use and is not
+    # written anywhere.  A typed one is saved, as asked.  QIDI's default is
+    # not saved (it is tried again anyway): only the IP and user are.
+    cfg = load_config()
+    if source == "typed":
         where = save_config(ip, user, password)
         say("Login saved.  Password stored in %s" % where)
+    elif source == "default" and (
+            not cfg.get("ip")
+            or ((cfg.get("ip"), cfg.get("user")) == (ip, user)
+                and saved_password(cfg))):
+        # Saved when nothing is saved yet, or when the saved password for
+        # this same login was just refused; a one-off --ip or --user does
+        # not replace another saved login.
+        save_config(ip, user, None)
+        say("IP address and user saved; QIDI's default password is not "
+            "stored")
 
     tag, files = download_release(args.tag)
     image_path, image_sha, image_data = files[IMAGE_ASSET]
@@ -1097,6 +1196,10 @@ def run(args):
         raise Stop("not touching the printer: %s.  Run again when it is "
                    "idle" % reason)
 
+    if current == set(sections) and not args.force:
+        say("Every Box already runs this build.  Nothing to do (--force "
+            "flashes anyway).")
+        return 0
     picked = choose_boxes(args, term, [box_number(s) for s in sections],
                           args.dry_run)
     chosen = [s for s in sections if box_number(s) in picked]
