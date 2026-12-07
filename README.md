@@ -47,6 +47,29 @@ while a flash may still be running, when it leaves the services stopped and says
 the printer's own client must not meet a Box mid-flash. Needs Python 3.8 or newer on your computer.
 Tested from macOS; the Linux and Windows paths are written but have not been run there yet.
 
+### Printer host fix
+
+The same run also offers a fix for the printer itself, not the Boxes. QIDI's
+`klippy/extras/stepper_enable.py` on the printer turns a motor on 300 ms before it moves. When the
+printer has been idle, Klipper schedules the move only 0.25 s ahead (a homing move about 0.15 s),
+so that moment has already passed when the command reaches the controller: the mainboard logs
+`Timer too close`, and the fixed Box firmware counts the command as a late timer (`box_fault t=`).
+The fixed file keeps QIDI's 300 ms whenever there is time for it, otherwise schedules the enable
+0.1 s ahead of the controller's present time and of that motor's last disable, and never after
+the move. On the printer it removed the `Timer too close` lines from homing; a Box feed after idle
+was not yet observed with it.
+
+The updater lists the file's state (QIDI's original, installed, an older version of the fix, or an
+unknown version) and asks whether to install it; `--host-fix` or `--no-host-fix` answers that.
+It writes the file only over QIDI's original or an older version of the fix, recognised by
+sha256, so a file changed by a QIDI software update is reported and left alone. It does so only
+on an idle printer whose Klipper is ready, after the Boxes if any are flashed in the same run:
+it checks the upload's sha256, compiles it with the printer's own Klipper Python, keeps a backup
+in `~/qidi-box-update`, restarts the printer's services and waits for Klipper. If Klipper does
+not come back ready, the old file is put back. Being ready shows the file loads; the motor timing
+itself only runs when a motor moves. `qidi-box-update --revert-host-fix` puts QIDI's original
+back (the release carries it as `stepper_enable.qidi.py`).
+
 The one-liner trusts this repository and GitHub's TLS; everything it downloads after that is
 checked against the release's checksums.
 
@@ -107,8 +130,8 @@ Unpack the toolchain into `./toolchain/` instead and `./build.sh` finds it. The 
 <https://developer.arm.com/downloads/-/gnu-rm>.
 
 CI builds both variants from a clean checkout on every push. On a `v*` tag it publishes a
-release with the fixed image, `tools/update_boxes.py`, `tools/box_flash.py` and their
-`SHA256SUMS`.
+release with the fixed image, `tools/update_boxes.py`, `tools/box_flash.py`, the two printer
+host files from `host/` (checked against their pinned sha256 first) and their `SHA256SUMS`.
 
 ## Flashing
 
@@ -126,6 +149,7 @@ build.sh      builds either variant
 install.sh    one-line installer of the updater (Linux, macOS)
 install.ps1   one-line installer of the updater (Windows)
 tools/        update_boxes.py (the updater) and box_flash.py (per-Box flasher, runs on the printer)
+host/         printer host fix: stepper_enable.py (fixed) and stepper_enable.qidi.py (QIDI's)
 src/          the six QIDI Box modules
 klipper/      upstream Klipper (ae227d485cda) with the Box modifications
 DEFECTS.md    the defects, with addresses
