@@ -53,7 +53,10 @@ extern struct box_fault_counts box_faults;
 uint32_t box_fault_mcb_sum(void);
 
 // MCB_ERROR codes (E, design section E.3).  Kept here because the report
-// task prints the STARVED count on its own.
+// task prints the STARVED count on its own.  F6 (2026-12-07): STARVED is
+// no longer raised (one chunk per tick, as stock, runs the stepper dry
+// between ticks by design); the code keeps its number so later codes keep
+// theirs, and box_fault2 keeps its starve= field (always 0).
 // v3-1 / critique #2: NOPOOL (9) is a feed whose own move pool was empty
 // at a push, or was still not full when a start had waited 2 s on an idle
 // stepper.  Critique #12, design v4 item 2: PREEMPT (10) is a feed ended

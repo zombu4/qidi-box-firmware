@@ -213,6 +213,13 @@ Re-checked: those are the only two references to `0x200003aa` in all 168 functio
 * One shared set of saved-stepper globals (`0x20000250`, `0x2000024c`), so a second MCB oid
   corrupts the first one's restore state.
 
+Not a defect, and kept as stock: `mcb_feed_queue` hands the stepper one chunk (at most 128
+steps) per timer period (`0x0800b64e`, return at `0x0800b698`–`0x0800b6a8`). With the host's
+period of 8.4 ms (`default_ticks` 8400 µs) that holds a feed to 128 steps per 8.4 ms, about
+65 mm/s, below the host's `v_feed` of 100 mm/s, and the printer's other motion is matched to
+that rate. F5 treated the limit as a defect and supplied up to 16 chunks per period, so the Box
+fed at the full 100 mm/s. F6 supplies one chunk per period again.
+
 ## F. Stepper extensions
 
 * `get_last_step_dir`, `0x08009c20`, returns the *next* direction flag, not the last

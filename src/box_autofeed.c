@@ -278,7 +278,13 @@ uint32_t mcb_host_last_clock;        // 0x200003bc
 // with the stock formats; MCB_ERROR codes (E.3 of the fix design) report
 // every auto-feed recovery, each code at most once per mcb_auto_start.
 #define MCB_RESERVED_SLOTS 32         // entries of one feed's own move pool (v3-1)
-#define MCB_PUSH_MAX       16         // chunks pushed per timer tick
+// F6 (2026-12-07): one chunk per timer tick, as stock (mcb_feed_queue's
+// stock arm returns after its one command_queue_step, image 0x0800b64e /
+// 0x0800b698..0x0800b6a8).  F5 pushed up to 16, so a feed reached the
+// host's v (v_feed 100 mm/s) where stock is held to 128 steps per period
+// (8.4 ms with the host's default_ticks 8400: 64.8 mm/s); the Box then
+// pulled filament 1.5x faster than the extruder the host matches to it.
+#define MCB_PUSH_MAX       1          // chunks pushed per timer tick
 #define MCB_EDGE_MAX_RATE  (MCB_CLOCK_FREQ / 175) // 175 ticks: shortest step interval, stepper.c
 #define MCB_WAIT_TICKS     (2 * MCB_CLOCK_FREQ)   // bound of the ARMED start wait
 // Change B of 2026-12-06: the FINISHING / ABORTING bound is its own
@@ -297,8 +303,10 @@ uint32_t mcb_host_last_clock;        // 0x200003bc
 // Design v4 item 4 (G1-3, V-2): MCB_REP_ARMED is the MCB_STATE 1 of
 // mcb_auto_start and of a re-arm after a preempt, sent by the report task
 // so it keeps its place in the report order.
-// v3-1: MCB_F_NOPOOL marks a tick whose push found the feed pool empty, so
-// the next load onto an idle stepper is not also reported as STARVED.
+// v3-1: MCB_F_NOPOOL marks a tick whose push found the feed pool empty
+// (F5 read it so the next load onto an idle stepper was not also reported
+// as STARVED; F6 raises no STARVED, so it is only state, readable with
+// debug_read, cleared by the next successful push).
 enum { MCB_REP_RUNNING = 1, MCB_REP_DONE = 2, MCB_REP_ABORT = 4, MCB_REP_STATE4 = 8
        , MCB_REP_IDLE = 16, MCB_REP_ARMED = 32 };
 // Review v4 S1: MCB_F_HOLD is set when a host command preempted the feed;
@@ -514,8 +522,10 @@ mcb_reset_queue(struct mcb_auto *m)
 // move of the stepper, so the feed never holds more than its
 // MCB_RESERVED_SLOTS pool entries.  sched_ticks, steps, skip_steps and
 // chunk_read change only after a successful push; a refused chunk is
-// offered again on the next tick.  A chunk loaded onto an idle stepper
-// after the first push means the stepper had run dry (STARVED).
+// offered again on the next tick.  F6: with one chunk per tick, as stock,
+// the stepper runs dry between ticks whenever a chunk plays out in less
+// than one period; that is stock's supply rate, not a fault, so it is not
+// reported (MCB_E_STARVED keeps its number and is no longer raised).
 //
 // Review item 3: a chunk the stepper discards because it waits for
 // reset_step_clock (SF_NEED_RESET; stepper_queue_step_try returns -2)
@@ -598,7 +608,7 @@ mcb_feed_queue(struct mcb_auto *m)
         }
         count -= skip;
         // G1-2 (design v4 item 3, critique v4 #5): the stepper ran dry
-        // after an earlier push (STARVED or an empty pool).  The chunk
+        // after an earlier push (between ticks, or after an empty pool).  The chunk
         // would count from the stale last step time and its overdue steps
         // would fire back to back, so the step clock is moved to now first,
         // and the feed's timeline moves by the same gap so the FINISHING
@@ -631,11 +641,6 @@ mcb_feed_queue(struct mcb_auto *m)
             mcb_error(m, MCB_E_DISCARD);
         else
             depth++;                      // the chunk is in the queue
-        // v3-1 (audit A5): a load onto an idle stepper right after an empty
-        // pool is that NOPOOL, already reported, not a second STARVED
-        if (ret == 1 && (m->feed_flags & MCB_F_PUSHED)
-            && !(m->feed_flags & MCB_F_NOPOOL))
-            mcb_error(m, MCB_E_STARVED);  // stepper had run dry
         m->feed_flags = (m->feed_flags | MCB_F_PUSHED) & ~MCB_F_NOPOOL;
         m->skip_steps = 0;
         m->sched_ticks += (uint64_t)c->interval * count
@@ -1650,19 +1655,17 @@ command_mcb_auto_start(uint32_t *args)
     // until the whole function can be matched (tools/compare_code.py).
     m->enable = gpio_out_setup(args[5], m->invert != 0);
 #if CONFIG_QIDI_BOX_FIXES
-    // Defect E3 and A (DEFECTS.md E): stock accepts any v, so a
-    // feed faster than the chunks can be supplied runs dry, and an
-    // a == INT32_MIN overflows a_abs * 2.  Fixed: v is lowered to the rate
-    // MCB_PUSH_MAX chunks of MCB_MAX_CHUNK_STEPS per period can supply (and
-    // to the shortest step interval), reported as RATE; a is kept one above
-    // INT32_MIN.  rest is the period the timer will run with.
+    // Defect E3 and A (DEFECTS.md E): an a == INT32_MIN overflows
+    // a_abs * 2, and a v above one step edge per 175 ticks cannot be
+    // stepped.  Fixed: v is lowered to the shortest step interval, reported
+    // as RATE; a is kept one above INT32_MIN.  F6 (2026-12-07): stock
+    // accepts any v and its one-chunk-per-tick supply sets the real rate;
+    // F5 also lowered v to what MCB_PUSH_MAX chunks per period could
+    // supply, which no longer applies (MCB_PUSH_MAX is 1, as stock).  rest
+    // is the period the timer will run with.
     uint32_t rest = m->rest_ticks ? m->rest_ticks : MCB_DEFAULT_REST;
-    uint64_t cap = (uint64_t)MCB_PUSH_MAX * MCB_MAX_CHUNK_STEPS * MCB_CLOCK_FREQ
-                   / rest;
-    if (cap > MCB_EDGE_MAX_RATE)
-        cap = MCB_EDGE_MAX_RATE;
-    if (m->v > cap) {
-        m->v = cap;                       // feed runs slower, never starves
+    if (m->v > MCB_EDGE_MAX_RATE) {
+        m->v = MCB_EDGE_MAX_RATE;
         mcb_error(m, MCB_E_RATE);
     }
     if ((int32_t)m->a == INT32_MIN)
@@ -2076,7 +2079,8 @@ DECL_COMMAND(command_mcb_auto_start, "mcb_auto_start oid=%c v=%u a=%u lmax=%u"
 // Review item 4: the timer is taken out of the list first, so mcb_event
 // cannot run while the state is tested and changed.  Before, the queue
 // was aborted while the timer was still listed (mcb_event could push up
-// to MCB_PUSH_MAX chunks onto the idle stepper, a false STARVED), and the
+// to MCB_PUSH_MAX chunks onto the idle stepper; F5 reported that as a
+// false STARVED), and the
 // MCB_F_ABORT read-modify-write could land after FINISHING had already
 // gone to ARMED, where the next start cleared it and the abort was lost.
 // FINISHING and ABORTING put the timer back with its pending waketime
