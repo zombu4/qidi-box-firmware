@@ -497,7 +497,7 @@ def image_build_versions(data):
 
     Found the way box_flash.py finds it: a zlib stream that inflates to the
     end of its stream into a JSON object with "config" and "commands".  The
-    build note in it (e.g. "note: qidi-box-fixes-5") is what tells one of our
+    build note in it (e.g. "note: qidi-box-fixes-6") is what tells one of our
     builds from another; the dictionary's "version" and the USB product
     string can stay the same across builds.
     """
