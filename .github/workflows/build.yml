@@ -131,6 +131,12 @@ jobs:
           fix; the updater offers them and can restore QIDI's \`stepper_enable.qidi.py\`
           and \`gcode.qidi.py\`.
 
+          The updater also offers, as its own question, to make the print-start purge
+          (QIDI's CHECK_HOTEND_AND_FLUSH: 50 + 60 + 60 mm) one 60 mm purge; it edits the
+          printer's own filament.cfg, no file is published for it. \`--yes\` does
+          everything without asking, e.g.
+          \`curl -fsSL https://raw.githubusercontent.com/zombu4/qidi-box-firmware/main/install.sh | bash -s -- --yes --ip <printer IP>\`
+
           Flashing firmware to a device is done at your own risk; see NOTICE." \
             release/box-fixed.bin release/update_boxes.py release/box_flash.py \
             release/stepper_enable.py release/stepper_enable.qidi.py \

@@ -81,6 +81,36 @@ release carries them as `stepper_enable.qidi.py` and `gcode.qidi.py`). When a fi
 sha256 of its previous version goes into `HOST_FIXES` in `tools/update_boxes.py`, so the updater
 still recognises it.
 
+### Print-start purge (optional)
+
+QIDI's `CHECK_HOTEND_AND_FLUSH` macro (`~/printer_data/config/klipper-macros-qd/filament.cfg`)
+purges three times in a row at the start of a print with the Box: 50 mm, then 60 mm twice. The
+updater offers, as its own question (default no), to make that one purge of 60 mm. It changes
+exactly two lines of the printer's own file, and only when that file is QIDI's (checked by
+sha256); the result must have the expected sha256 too, so a file changed by a QIDI update is
+reported and left alone. No QIDI file is published for this: the updater makes the changed file
+from the printer's. It is installed like the host fix (backup, one restart, put back if Klipper
+does not come up ready). `--purge-fix` or `--no-purge-fix` answers the question;
+`qidi-box-update --revert-purge-fix` puts QIDI's two lines back.
+
+### Everything without asking
+
+`--yes` never asks: it flashes every Box that does not run the release yet (or those named with
+`--box`), and installs the host fix and the purge change wherever they can be installed;
+`--no-host-fix` or `--no-purge-fix` still leaves that part out. The first run needs `--ip`, as
+nothing is saved yet. From the one-liners:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/zombu4/qidi-box-firmware/main/install.sh | bash -s -- --yes --ip 192.168.1.50
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/zombu4/qidi-box-firmware/main/install.ps1))) --yes --ip 192.168.1.50
+```
+
+With `--yes` the Linux/macOS installer also runs without a terminal (cron, ssh without a tty).
+The PowerShell form has not been run on Windows yet.
+
 The one-liner trusts this repository and GitHub's TLS; everything it downloads after that is
 checked against the release's checksums.
 

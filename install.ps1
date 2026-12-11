@@ -5,7 +5,9 @@
 # It finds Python 3.8 or newer, builds a private environment with paramiko,
 # downloads update_boxes.py from the newest release and checks it against
 # that release's SHA256SUMS, installs a `qidi-box-update` command, and runs
-# it once.
+# it once.  With options, e.g. everything without asking:
+#
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/zombu4/qidi-box-firmware/main/install.ps1))) --yes --ip 192.168.1.50
 #
 # Native programs (python, pip) are checked through $LASTEXITCODE, not
 # through $ErrorActionPreference: in Windows PowerShell 5.1 a native
@@ -113,4 +115,6 @@ if (-not ($userPath -split ';' | Where-Object { $_ -eq $bin })) {
 $env:Path = "$env:Path;$bin"
 Write-Host "Installed $launcher"
 
-& $vpy $dest
+# Options given to the script are passed on to the updater (run through a
+# script block, see the top); under plain "irm | iex" there are none.
+& $vpy $dest @args

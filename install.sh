@@ -7,6 +7,9 @@
 # downloads update_boxes.py from the newest release and checks it against
 # that release's SHA256SUMS, installs a `qidi-box-update` command, and runs
 # it once.  Prompts come from the terminal, so it works when piped from curl.
+# Options go after "bash -s --", e.g. everything without asking:
+#
+#   curl -fsSL https://raw.githubusercontent.com/zombu4/qidi-box-firmware/main/install.sh | bash -s -- --yes --ip 192.168.1.50
 set -eu
 
 REPO="zombu4/qidi-box-firmware"
@@ -91,9 +94,15 @@ case ":$PATH:" in
     *) echo "Note: $BIN is not on your PATH; run it as $BIN/$APP" ;;
 esac
 
-# [ -r /dev/tty ] only tests permissions; actually opening it is the test
-# (it fails with ENXIO when there is no controlling terminal).
-if (exec </dev/tty) 2>/dev/null; then
+# --yes never asks, so it runs without a terminal too (cron, ssh without a
+# tty).  Otherwise the prompts need one: [ -r /dev/tty ] only tests
+# permissions; actually opening it is the test (it fails with ENXIO when
+# there is no controlling terminal).
+yes=0
+for a in "$@"; do [ "$a" = "--yes" ] && yes=1; done
+if [ "$yes" = 1 ]; then
+    exec "$BIN/$APP" "$@"
+elif (exec </dev/tty) 2>/dev/null; then
     exec "$BIN/$APP" "$@" </dev/tty
 else
     echo "No terminal available; run $APP yourself to update the Boxes."

@@ -22,6 +22,17 @@ carries each fixed file and QIDI's original; a fixed file is installed only
 over QIDI's original or an older version of its fix, recognised by sha256,
 and --revert-host-fix puts QIDI's back.
 
+It offers, as a separate choice, the print-start purge change: QIDI's
+CHECK_HOTEND_AND_FLUSH macro (klipper-macros-qd/filament.cfg) purges three
+times, 50 + 60 + 60 mm; the change makes it one 60 mm purge.  The updater
+makes the changed file from the printer's own one, only when that is QIDI's
+exact file (sha256), and checks the result's sha256; --revert-purge-fix puts
+QIDI's lines back.  No QIDI file is published for it.
+
+--yes does everything without asking: it flashes every Box that does not
+run the release yet and installs the host fix and the purge change wherever
+they can be installed.
+
 The Boxes are USB devices of the printer's own host board, not of this
 computer, so the flashing itself runs on the printer; this program drives it
 over SSH.
@@ -35,6 +46,11 @@ Usage:
     qidi-box-update --host-fix      install the printer host fix without asking
     qidi-box-update --no-host-fix   leave the printer host files alone
     qidi-box-update --revert-host-fix  put QIDI's host files back
+    qidi-box-update --purge-fix     make the print-start purge one 60 mm purge
+    qidi-box-update --no-purge-fix  leave the purge as it is
+    qidi-box-update --revert-purge-fix  put QIDI's purge back
+    qidi-box-update --yes           every Box, the host fix and the purge
+                                    change, without asking
     qidi-box-update --forget        delete the saved IP, user and password
 """
 
@@ -70,8 +86,22 @@ SUMS_ASSET = "SHA256SUMS"
 # is recognised and can be upgraded or reverted.  When a fix changes, its
 # outgoing sha256 is added to "known".  Files are replaced in this order and
 # put back in the reverse order.
+#
+# "group" is the choice a file belongs to: "host" (the host fix, asked once
+# for its files) or "purge" (the print-start purge change, asked on its
+# own).  "check" "python" compiles and runs an upload with the printer's
+# Klipper Python before anything changes; "none" leaves that to Klipper's
+# start (a config it cannot load never reports ready, and the change is
+# rolled back).
+#
+# An entry with "edits" is not a release asset: the updater makes both
+# versions from the printer's own file (make_edited), only when that is
+# exactly QIDI's (qidi_sha) or exactly the changed one (fix_sha).  Each edit
+# is one whole line, matched with the line break before it, so it cannot
+# match the tail of a longer line.  "fix" and "qidi" then name the two files
+# in the updater's cache.
 HOST_FIXES = (
-    {"name": "stepper_enable.py",
+    {"name": "stepper_enable.py", "group": "host", "check": "python",
      "rel": "klipper/klippy/extras/stepper_enable.py",
      "fix": "stepper_enable.py", "qidi": "stepper_enable.qidi.py",
      "qidi_sha":
@@ -79,13 +109,32 @@ HOST_FIXES = (
      "known": (
          "efa0056e98d80c8697d8779899a41f6a24c31816b54ec657177f3f8fb52f3e31",
      )},
-    {"name": "gcode.py",
+    {"name": "gcode.py", "group": "host", "check": "python",
      "rel": "klipper/klippy/gcode.py",
      "fix": "gcode.py", "qidi": "gcode.qidi.py",
      "qidi_sha":
          "9decc3deab05e1821abc0319ea77d033b2e22ee9445aaafc5659aaaec29fb224",
      "known": ()},
+    # QIDI's CHECK_HOTEND_AND_FLUSH: "G1 E50 F300", then range(1,3) runs
+    # "G1 E60 F300" twice more.  Changed: one purge of 60 mm, the loop runs
+    # no time.  The file has CRLF line ends.
+    {"name": "filament.cfg", "group": "purge", "check": "none",
+     "rel": "printer_data/config/klipper-macros-qd/filament.cfg",
+     "fix": "filament.cfg", "qidi": "filament.qidi.cfg",
+     "qidi_sha":
+         "a1c3f5f6149a051bf5100a66d7b22b1db2a6a9119aadf758ef47a58b28d4ac86",
+     "fix_sha":
+         "2c58569cb875f4563029e46d665841036d9fa2687fb80857a5179cee927ae711",
+     "edits": (
+         (b"\n    G1 E50 F300\r\n", b"\n    G1 E60 F300\r\n"),
+         (b"\n    {% for i in range(1,3) %}\r\n",
+          b"\n    {% for i in range(1,1) %}\r\n"),
+     ),
+     "known": ()},
 )
+GROUPS = ("host", "purge")
+GROUP_TITLE = {"host": "Printer host fix",
+               "purge": "Print-start purge change"}
 HOST_PYTHON_REL = "klippy-env/bin/python"
 HOST_HOME = None
 HOST_PYTHON = None
@@ -446,6 +495,8 @@ def download_release(tag_wanted):
     # or not at all.
     host = []
     for hf in HOST_FIXES:
+        if "edits" in hf:
+            continue        # made from the printer's file, not an asset
         pair = (hf["fix"], hf["qidi"])
         have = [n for n in pair if n in assets]
         if have and len(have) != len(pair):
@@ -470,6 +521,8 @@ def download_release(tag_wanted):
     # QIDI's original is the restore source: it must be exactly QIDI's file,
     # whatever SHA256SUMS says.
     for hf in HOST_FIXES:
+        if "edits" in hf:
+            continue
         if hf["qidi"] in files and files[hf["qidi"]][1] != hf["qidi_sha"]:
             raise Stop("%s of release %s is not QIDI's %s (sha256 %s); "
                        "refusing" % (hf["qidi"], tag, hf["name"],
@@ -1043,12 +1096,26 @@ def host_state(pr, files, hf):
     """(state, live sha) of the printer's copy of the host file hf.
 
     fix: this release's fix; qidi: QIDI's original; older: an earlier
-    published fix; other: a file this updater does not know; missing."""
+    published fix; other: a file this updater does not know; missing;
+    unreadable: an "edits" file with a known sha256 that could not be
+    fetched intact."""
     status, out, _ = pr.run("sha256sum %s" % shlex.quote(host_path(hf)))
     words = out.split()
     if status != 0 or not words or not re.match(r"^[0-9a-f]{64}$", words[0]):
         return "missing", None
     live = words[0]
+    if "edits" in hf:
+        if live not in (hf["qidi_sha"], hf["fix_sha"]):
+            return "other", live
+        try:
+            made = make_edited(pr, hf, live)
+        except Stop as e:
+            say("  %s: could not read it from the printer (%s)"
+                % (hf["name"], e))
+            return "unreadable", live
+        if not made:
+            return "other", live
+        files.update(made)
     if hf["fix"] in files and live == files[hf["fix"]][1]:
         return "fix", live
     if live == hf["qidi_sha"]:
@@ -1058,13 +1125,58 @@ def host_state(pr, files, hf):
     return "other", live
 
 
+def apply_edits(data, edits):
+    """data with every (old, new) replaced, or None unless each old occurs
+    exactly once."""
+    for old, new in edits:
+        if data.count(old) != 1:
+            return None
+        data = data.replace(old, new)
+    return data
+
+
+def make_edited(pr, hf, live):
+    """Fetch the printer's copy of the "edits" entry hf (sha256 live, which
+    is its qidi_sha or fix_sha) and make both versions from it in the cache.
+    Returns {fix name: (path, sha, data), qidi name: ...}, or None when the
+    edits do not give exactly the other version."""
+    dest = os.path.join(cache_dir(), "printer")
+    private_mkdir(dest)
+    got = os.path.join(dest, "%s.live" % hf["name"])
+    pr.get(host_path(hf), got)
+    with open(got, "rb") as f:
+        data = f.read()
+    os.remove(got)
+    if hashlib.sha256(data).hexdigest() != live:
+        raise Stop("it changed while being read")
+    if live == hf["qidi_sha"]:
+        qidi, fix = data, apply_edits(data, hf["edits"])
+    else:
+        fix = data
+        qidi = apply_edits(data, [(n, o) for o, n in hf["edits"]])
+    if fix is None or qidi is None:
+        return None
+    out = {}
+    for name, body, want in ((hf["fix"], fix, hf["fix_sha"]),
+                             (hf["qidi"], qidi, hf["qidi_sha"])):
+        digest = hashlib.sha256(body).hexdigest()
+        if digest != want:
+            return None
+        path = os.path.join(dest, name)
+        with open(path, "wb") as f:
+            f.write(body)
+        out[name] = (path, digest, body)
+    return out
+
+
 def host_states(pr, files):
-    """[(entry, carried by the release, state, live sha)] for every host
-    file, in HOST_FIXES order."""
+    """[(entry, carried, state, live sha)] for every host file, in
+    HOST_FIXES order.  Carried: the release has the file's fix and QIDI's
+    original; an "edits" entry is always carried (the updater makes it)."""
     out = []
     for hf in HOST_FIXES:
         state, live = host_state(pr, files, hf)
-        out.append((hf, hf["fix"] in files, state, live))
+        out.append((hf, "edits" in hf or hf["fix"] in files, state, live))
     return out
 
 
@@ -1075,26 +1187,39 @@ def host_label(state, live):
         "older": "an older version of the fix is installed",
         "other": "unknown version (sha256 %s), left alone" % live,
         "missing": "file not found, left alone",
+        "unreadable": "could not be read from the printer, left alone",
     }[state]
 
 
-def choose_host(args, term, offered, dry_run):
-    """Whether to install the host fix for the files named in offered: from
-    the flags, or asked once for all of them."""
-    if args.no_host_fix:
+GROUP_FLAG = {"host": "--host-fix", "purge": "--purge-fix"}
+
+
+def choose_group(args, term, group, offered, dry_run):
+    """Whether to install the group's files named in offered: from the
+    flags (--yes, --<group>-fix, --no-<group>-fix), or asked once."""
+    flag = GROUP_FLAG[group]
+    if getattr(args, "no_%s_fix" % group):
         return False
+    wanted = getattr(args, "%s_fix" % group)
     if not offered:
-        if args.host_fix:
-            say("--host-fix: already installed.")
+        if wanted:
+            say("%s: already installed." % flag)
         return False
-    if args.host_fix:
+    if wanted or args.yes:
         return True
     if not term.ok:
-        say("No terminal to ask on: the host fix is %s; --host-fix installs "
-            "it." % ("left out of the dry run" if dry_run else "not installed"))
+        say("No terminal to ask on: the %s is %s; %s installs it."
+            % (GROUP_TITLE[group].lower(),
+               "left out of the dry run" if dry_run else "not installed",
+               flag))
         return False
-    a = term.ask("Install the printer host fix (%s)? (y/n)"
-                 % ", ".join(offered), "y").lower()
+    if group == "host":
+        a = term.ask("Install the printer host fix (%s)? (y/n)"
+                     % ", ".join(offered), "y").lower()
+    else:
+        a = term.ask("Change the print-start purge to one 60 mm purge "
+                     "(QIDI's macro purges 50 + 60 + 60 mm)? (y/n)",
+                     "n").lower()
     return a in ("y", "yes")
 
 
@@ -1162,8 +1287,9 @@ def host_step(pr, action, items, tag):
     Refused unless the printer is idle, Klipper is ready and no box_flash.py
     runs, so a failure afterwards can only be this step's own; then every
     file already replaced is put back.  Each upload is checked by sha256,
-    compiled and executed as a module with the printer's own Klipper Python
-    (the host files import only the standard library) before anything
+    and, for a "python" file, compiled and executed as a module with the
+    printer's own Klipper Python (the host files import only the standard
+    library) before anything
     changes."""
     reason = safety_gate(pr)
     if reason:
@@ -1193,14 +1319,15 @@ def host_step(pr, action, items, tag):
             if status != 0 or out.split()[:1] != [src_sha]:
                 raise Stop("%s arrived on the printer with a different "
                            "sha256; nothing was changed" % up)
-            status, _, err = pr.run("test -x %s && %s -c %s %s" % (
-                shlex.quote(HOST_PYTHON), shlex.quote(HOST_PYTHON),
-                shlex.quote(check), shlex.quote(up)))
-            if status != 0:
-                raise Stop("%s does not load with the printer's Klipper "
-                           "Python %s (%s); nothing was changed"
-                           % (up, HOST_PYTHON,
-                              err.strip()[-300:] or "not found"))
+            if hf["check"] == "python":
+                status, _, err = pr.run("test -x %s && %s -c %s %s" % (
+                    shlex.quote(HOST_PYTHON), shlex.quote(HOST_PYTHON),
+                    shlex.quote(check), shlex.quote(up)))
+                if status != 0:
+                    raise Stop("%s does not load with the printer's Klipper "
+                               "Python %s (%s); nothing was changed"
+                               % (up, HOST_PYTHON,
+                                  err.strip()[-300:] or "not found"))
             path = host_path(hf)
             backup = "%s/%s.before-%s-%s" % (REMOTE_DIR, hf["name"], tag,
                                              stamp)
@@ -1281,26 +1408,35 @@ def host_step(pr, action, items, tag):
                 pass
 
 
-def revert_host(pr, args, tag, files, reason):
-    """--revert-host-fix: put QIDI's original back for every host file the
-    release carries and the printer has a version of the fix of."""
-    states = host_states(pr, files)
-    if not any(carried for _, carried, _, _ in states):
-        raise Stop("release %s does not carry QIDI's host files; give a "
-                   "release that has the host fix with --tag" % tag)
+def revert_host(pr, args, tag, files, reason, groups):
+    """--revert-host-fix / --revert-purge-fix: put QIDI's original back for
+    every file of the chosen groups that the release (or, for an "edits"
+    entry, the updater) carries and the printer has a version of the fix
+    of.  All of them in one step, one restart."""
+    states = [x for x in host_states(pr, files) if x[0]["group"] in groups]
+    if "host" in groups and not any(
+            carried for hf, carried, _, _ in states if hf["group"] == "host"):
+        msg = ("release %s does not carry QIDI's host files; give a "
+               "release that has the host fix with --tag" % tag)
+        if "purge" not in groups:
+            raise Stop(msg)
+        # The purge change is the updater's own: it is still put back.
+        say("--revert-host-fix: %s.  The purge change is still put back."
+            % msg)
+        states = [x for x in states if x[0]["group"] != "host"]
     items = []
     unknown = []
     for hf, carried, state, live in states:
+        title = GROUP_TITLE[hf["group"]]
         if not carried:
-            say("Printer host fix (%s): release %s does not carry it; it "
-                "stays as it is" % (hf["name"], tag))
+            say("%s (%s): release %s does not carry it; it stays as it is"
+                % (title, hf["name"], tag))
             continue
-        say("Printer host fix (%s): %s" % (hf["name"], host_label(state,
-                                                                   live)))
+        say("%s (%s): %s" % (title, hf["name"], host_label(state, live)))
         if state in ("fix", "older"):
             path, sha, _ = files[hf["qidi"]]
             items.append((hf, path, sha, live))
-        elif state in ("other", "missing"):
+        elif state in ("other", "missing", "unreadable"):
             unknown.append(hf["name"])
     if not items:
         if unknown:
@@ -1467,9 +1603,24 @@ def wait_links(pr, chips, limit=LINK_WAIT):
 
 def run(args):
     term = Terminal()
-    if args.revert_host_fix and (args.box or args.all or args.force):
-        raise Stop("--revert-host-fix restores the printer host files only; it "
-                   "does not take --box, --all or --force")
+    reverts = [g for g in GROUPS if getattr(args, "revert_%s_fix" % g)]
+    if reverts:
+        clash = [f for f, on in (("--yes", args.yes), ("--box", args.box),
+                                 ("--all", args.all), ("--force", args.force),
+                                 ("--host-fix", args.host_fix),
+                                 ("--purge-fix", args.purge_fix)) if on]
+        if clash:
+            raise Stop("%s only put%s QIDI's files back; %s cannot go with "
+                       "%s" % (" and ".join("--revert-%s-fix" % g
+                                            for g in reverts),
+                               "s" if len(reverts) == 1 else "",
+                               "it" if len(reverts) == 1 else "they",
+                               ", ".join(clash)))
+    if args.yes:
+        # Never asks: with no terminal, login uses --ip or the saved IP and
+        # the environment, saved or default password, and every choice
+        # comes from --yes.
+        term.ok = False
     # Everything the updater learns about the Boxes comes from the printer,
     # so it logs in first; a refused login stops before any download.
     pr, ip, user, password, source = login(args, term)
@@ -1506,8 +1657,8 @@ def run(args):
                                       else "refuses", reason))
     else:
         say("Safety gate: the printer is idle")
-    if args.revert_host_fix:
-        return revert_host(pr, args, tag, files, reason)
+    if reverts:
+        return revert_host(pr, args, tag, files, reason, reverts)
 
     # The Boxes this printer has: the [mcu mcu_boxN] sections of box.cfg,
     # which the printer's own client writes from the USB names.
@@ -1548,28 +1699,38 @@ def run(args):
         say("Bootloader device on USB: %s" % ", ".join(boots))
     hstates = host_states(pr, files)
     for hf, carried, hstate, hlive in hstates:
-        say("Printer host fix (%s): %s%s"
-            % (hf["name"], host_label(hstate, hlive),
+        say("%s (%s): %s%s"
+            % (GROUP_TITLE[hf["group"]], hf["name"],
+               host_label(hstate, hlive),
                "" if carried or hstate == "missing"
                else "; release %s does not carry it" % tag))
-    carried_states = [x for x in hstates if x[1]]
-    # Offered: every file the release carries that is QIDI's original or an
-    # older fix on this printer, in HOST_FIXES order.  A file in any other
-    # state is left alone.
-    offered = [(hf, hlive) for hf, carried, hstate, hlive in carried_states
-               if hstate in ("qidi", "older")]
-    if args.host_fix and not offered and not any(
-            x[2] == "fix" for x in carried_states):
-        # Asked for explicitly (often unattended): installing nothing when
-        # no file of the fix is in place is a failure, reported before
-        # anything is changed.  Files left alone (other, missing) do not
-        # count either way, so a run that installed what it could repeats
-        # cleanly.
-        raise Stop("--host-fix: the host fix cannot be installed here (%s)"
-                   % ("release %s does not carry it" % tag
-                      if not carried_states else
-                      "; ".join("%s: %s" % (hf["name"], host_label(st, lv))
-                                for hf, _, st, lv in carried_states)))
+    # Per group: offered are the files carried (by the release, or made by
+    # the updater) that are QIDI's original or an older fix on this
+    # printer, in HOST_FIXES order.  A file in any other state is left
+    # alone.
+    offered = {}
+    carried_by = {}
+    for group in GROUPS:
+        carried_by[group] = [x for x in hstates
+                             if x[1] and x[0]["group"] == group]
+        offered[group] = [(hf, hlive)
+                          for hf, _, hstate, hlive in carried_by[group]
+                          if hstate in ("qidi", "older")]
+        if getattr(args, "%s_fix" % group) and not offered[group] and not any(
+                x[2] == "fix" for x in carried_by[group]):
+            # Asked for explicitly (often unattended): installing nothing
+            # when no file of it is in place is a failure, reported before
+            # anything is changed.  Files left alone (other, missing) do not
+            # count either way, so a run that installed what it could
+            # repeats cleanly.  --yes asks for whatever can be installed,
+            # so it never fails here.
+            raise Stop("%s: the %s cannot be installed here (%s)"
+                       % (GROUP_FLAG[group], GROUP_TITLE[group].lower(),
+                          "release %s does not carry it" % tag
+                          if not carried_by[group] else
+                          "; ".join("%s: %s" % (hf["name"],
+                                                host_label(st, lv))
+                                    for hf, _, st, lv in carried_by[group])))
 
     # Klipper does not come up with a configured Box it cannot reach, and
     # box_flash.py refuses its normal path while a bootloader device is
@@ -1594,9 +1755,16 @@ def run(args):
     if current == set(sections) and not args.force:
         say("Every Box already runs this build (--force flashes anyway).")
         chosen = []
-    elif args.host_fix and not term.ok and not args.box and not args.all:
-        say("No terminal and neither --box nor --all: only the host fix is "
-            "considered.")
+    elif args.yes and not args.box:
+        # Every Box that does not run this build yet (--force: every Box).
+        chosen = [s for s in sections if args.force or s not in current]
+    elif ((args.host_fix or args.purge_fix) and not term.ok
+          and not args.box and not args.all):
+        say("No terminal and neither --box nor --all: only %s %s "
+            "considered." % (" and ".join(
+                "the %s" % GROUP_TITLE[g].lower() for g in GROUPS
+                if getattr(args, "%s_fix" % g)),
+                "is" if not (args.host_fix and args.purge_fix) else "are"))
         chosen = []
     else:
         picked = choose_boxes(args, term, [box_number(s) for s in sections],
@@ -1636,9 +1804,16 @@ def run(args):
                        "replace the firmware with QIDI's.  Refusing"
                        % (box_number(section), live, product))
 
-    want_host = choose_host(args, term, [hf["name"] for hf, _ in offered],
-                            args.dry_run)
-    if not order and not want_host:
+    # The files to install, in HOST_FIXES order: those of every group
+    # wanted (asked once per group, or from the flags).
+    wanted = [g for g in GROUPS
+              if choose_group(args, term, g,
+                              [hf["name"] for hf, _ in offered[g]],
+                              args.dry_run)]
+    install = [(hf, hlive) for hf, hlive in
+               sorted((x for g in wanted for x in offered[g]),
+                      key=lambda x: HOST_FIXES.index(x[0]))]
+    if not order and not install:
         say("Nothing to do.")
         return 0
 
@@ -1647,32 +1822,36 @@ def run(args):
             port_arg, port, _ = plan[section]
             say("Would flash box %d through %s %s"
                 % (box_number(section), port_arg, port))
-        if want_host:
-            for i, (hf, _) in enumerate(offered):
-                last = i == len(offered) - 1
-                say("Would install the printer host fix: %s (sha256 %s) "
-                    "replaces %s%s"
-                    % (hf["fix"], files[hf["fix"]][1], host_path(hf),
-                       "" if not last else ", then the services restart%s"
-                       % (" once the Boxes are done" if order else "")))
+        for i, (hf, _) in enumerate(install):
+            last = i == len(install) - 1
+            say("Would install the %s: %s (sha256 %s) replaces %s%s"
+                % (GROUP_TITLE[hf["group"]].lower(), hf["fix"],
+                   files[hf["fix"]][1], host_path(hf),
+                   "" if not last else ", then the services restart%s"
+                   % (" once the Boxes are done" if order else "")))
         say("Dry run: nothing was stopped, uploaded, flashed or replaced.")
         return 0
 
     if order:
         flash_boxes(pr, order, plan, cfg, known, tag, product, label,
                     image_path, image_sha, flasher_path, flasher_sha)
-    if want_host:
+    if install:
         # Its own step after the Boxes are back, so a printer that does not
-        # come up ready is known to be the host change's doing.
-        for hf, carried, hstate, hlive in carried_states:
-            if hstate in ("other", "missing"):
-                say("%s is left alone (%s)" % (hf["name"],
-                                               host_label(hstate, hlive)))
+        # come up ready is known to be the host change's doing.  All chosen
+        # files in one step: one restart, one rollback.
+        for g in wanted:
+            for hf, _, hstate, hlive in carried_by[g]:
+                if hstate in ("other", "missing", "unreadable"):
+                    say("%s is left alone (%s)" % (hf["name"],
+                                                   host_label(hstate, hlive)))
         items = [(hf, files[hf["fix"]][0], files[hf["fix"]][1], hlive)
-                 for hf, hlive in offered]
+                 for hf, hlive in install]
         host_step(pr, "install", items, tag)
-        say("Klipper is ready.  The printer host fix is installed (%s): %s."
-            % (tag, ", ".join(hf["name"] for hf, _ in offered)))
+        for g in wanted:
+            say("Klipper is ready.  The %s is installed (%s): %s."
+                % (GROUP_TITLE[g].lower(), tag,
+                   ", ".join(hf["name"] for hf, _ in install
+                             if hf["group"] == g)))
     return 0
 
 
@@ -1767,8 +1946,9 @@ def flash_boxes(pr, order, plan, cfg, known, tag, product, label,
 
 
 def main():
+    # No abbreviations: install.sh recognises --yes only as written.
     ap = argparse.ArgumentParser(
-        prog=APP, description=__doc__.split("\n")[0],
+        allow_abbrev=False, prog=APP, description=__doc__.split("\n")[0],
         epilog="The password can also be given in the environment variable "
                "%s." % PASSWORD_ENV)
     ap.add_argument("--ip", help="printer IP address")
@@ -1793,6 +1973,20 @@ def main():
     host.add_argument("--revert-host-fix", action="store_true",
                       help="put QIDI's stepper_enable.py and gcode.py back "
                            "(no Box is touched)")
+    purge = ap.add_mutually_exclusive_group()
+    purge.add_argument("--purge-fix", action="store_true",
+                       help="make the print-start purge one 60 mm purge "
+                            "(QIDI's: 50 + 60 + 60 mm) without asking")
+    purge.add_argument("--no-purge-fix", action="store_true",
+                       help="leave the print-start purge as it is")
+    purge.add_argument("--revert-purge-fix", action="store_true",
+                       help="put QIDI's print-start purge back (no Box is "
+                            "touched)")
+    ap.add_argument("--yes", action="store_true",
+                    help="never ask: flash every Box that does not run the "
+                         "release yet (or those of --box), install the host "
+                         "fix and the purge change wherever they can be "
+                         "installed; needs --ip on the first run")
     ap.add_argument("--forget", action="store_true",
                     help="delete the saved IP, user, password and host key")
     ap.add_argument("--log", help="transcript file (default: in the cache "
