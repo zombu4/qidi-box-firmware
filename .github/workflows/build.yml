@@ -1,0 +1,144 @@
+name: build
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+env:
+  # GNU Arm Embedded 10.3-2021.10, the release the stock image names in its own
+  # build_versions string. The checksum is of the archive this pin was made from.
+  ARM_URL: https://developer.arm.com/-/media/Files/downloads/gnu-rm/10.3-2021.10/gcc-arm-none-eabi-10.3-2021.10-x86_64-linux.tar.bz2
+  ARM_SHA256: 97dbb4f019ad1650b732faffcc881689cedc14e2b7ee863d390e0a41ef16c9a3
+  ARM_DIR: gcc-arm-none-eabi-10.3-2021.10
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [stock, fixed]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache toolchain
+        id: toolchain-cache
+        uses: actions/cache@v4
+        with:
+          path: toolchain
+          key: ${{ env.ARM_DIR }}-x86_64-linux-${{ env.ARM_SHA256 }}
+
+      - name: Fetch toolchain
+        if: steps.toolchain-cache.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          curl -fsSL -o gcc-arm.tar.bz2 "$ARM_URL"
+          echo "$ARM_SHA256  gcc-arm.tar.bz2" | sha256sum -c -
+          mkdir -p toolchain
+          tar -xjf gcc-arm.tar.bz2 -C toolchain
+          rm -f gcc-arm.tar.bz2
+
+      - name: Toolchain version
+        run: |
+          set -eu
+          "toolchain/$ARM_DIR/bin/arm-none-eabi-gcc" --version
+          python3 --version
+
+      - name: Build ${{ matrix.variant }}
+        run: BOX_VARIANT=${{ matrix.variant }} ./build.sh
+
+      - name: Image
+        id: image
+        run: |
+          set -eu
+          if [ "${{ matrix.variant }}" = fixed ]; then out=klipper/out-fixed; else out=klipper/out; fi
+          echo "out=$out" >> "$GITHUB_OUTPUT"
+          ls -l "$out/klipper.bin"
+          sha256sum "$out/klipper.bin"
+          echo "size $(stat -c%s "$out/klipper.bin") bytes"
+          cp "$out/klipper.bin" "box-${{ matrix.variant }}.bin"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: box-firmware-${{ matrix.variant }}
+          path: |
+            box-${{ matrix.variant }}.bin
+            ${{ steps.image.outputs.out }}/klipper.dict
+            ${{ steps.image.outputs.out }}/klipper.elf
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect images
+        run: |
+          set -eu
+          mkdir -p release
+          # Only the fixed image is published. The stock variant is a build-time
+          # reference with the fixes switched off; it is not QIDI's shipped image
+          # and is not a way back to stock, so shipping it would mislead.
+          cp artifacts/box-firmware-fixed/box-fixed.bin release/
+          # The updater and the per-Box flasher it runs on the printer are
+          # published beside the image, so qidi-box-update can check every
+          # file it downloads against this release's SHA256SUMS.
+          cp tools/update_boxes.py tools/box_flash.py release/
+          # The printer-host fix files and QIDI's originals they replace.  The
+          # updater recognises the printer's files by sha256, so a checkout that changed
+          # a byte (line endings included) must not be published.
+          echo "efa0056e98d80c8697d8779899a41f6a24c31816b54ec657177f3f8fb52f3e31  host/stepper_enable.py" | sha256sum -c -
+          echo "94bdb64bd4a091452a10fc273993b6dc481dfc2c2e0807bdec742439f64040de  host/stepper_enable.qidi.py" | sha256sum -c -
+          echo "294bc3bce94f72211c95ac86ef802156a401f2b2ddec2b009dd91c78f53c1f9f  host/gcode.py" | sha256sum -c -
+          echo "9decc3deab05e1821abc0319ea77d033b2e22ee9445aaafc5659aaaec29fb224  host/gcode.qidi.py" | sha256sum -c -
+          cp host/stepper_enable.py host/stepper_enable.qidi.py \
+            host/gcode.py host/gcode.qidi.py release/
+          cd release
+          sha256sum box-fixed.bin update_boxes.py box_flash.py \
+            stepper_enable.py stepper_enable.qidi.py \
+            gcode.py gcode.qidi.py | tee SHA256SUMS
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "${GITHUB_REF_NAME}" \
+            --notes "Built by CI from ${GITHUB_SHA}.
+
+          \`box-fixed.bin\` is the Box firmware with the defect fixes compiled in. Its
+          sha256 is in SHA256SUMS.
+
+          To update the Boxes from Linux or macOS:
+          \`curl -fsSL https://raw.githubusercontent.com/zombu4/qidi-box-firmware/main/install.sh | bash\`
+          From Windows PowerShell:
+          \`irm https://raw.githubusercontent.com/zombu4/qidi-box-firmware/main/install.ps1 | iex\`
+
+          \`stepper_enable.py\` (Klipper's motor-enable timing) and \`gcode.py\` (no
+          traceback when nothing reads Klipper's g-code terminal) are the printer-host
+          fix; the updater offers them and can restore QIDI's \`stepper_enable.qidi.py\`
+          and \`gcode.qidi.py\`.
+
+          The updater also offers, as its own question, to make the print-start purge
+          (QIDI's CHECK_HOTEND_AND_FLUSH: 50 + 60 + 60 mm) one 60 mm purge; it edits the
+          printer's own filament.cfg, no file is published for it. \`--yes\` does
+          everything without asking, e.g.
+          \`curl -fsSL https://raw.githubusercontent.com/zombu4/qidi-box-firmware/main/install.sh | bash -s -- --yes --ip <printer IP>\`
+
+          Flashing firmware to a device is done at your own risk; see NOTICE." \
+            release/box-fixed.bin release/update_boxes.py release/box_flash.py \
+            release/stepper_enable.py release/stepper_enable.qidi.py \
+            release/gcode.py release/gcode.qidi.py \
+            release/SHA256SUMS

@@ -1,0 +1,3 @@
+# The printer-host files are shipped byte for byte: the updater recognises the
+# printer's file by its sha256, so their CRLF line endings must never change.
+host/* -text

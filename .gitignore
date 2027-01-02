@@ -1,0 +1,21 @@
+# Build output
+klipper/out/
+klipper/out-fixed/
+
+# Kconfig working files; the committed configurations are .config.box and
+# .config.box-fixed, which build.sh copies into place
+klipper/.config
+klipper/.config.old
+
+# Toolchain unpacked into the tree
+toolchain/
+
+# Editor and OS droppings
+*.swp
+*~
+.DS_Store
+
+# Python bytecode (carries absolute build paths)
+__pycache__/
+*.pyc
+*.pyo
